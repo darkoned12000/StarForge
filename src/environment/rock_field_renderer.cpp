@@ -4,6 +4,7 @@
 
 #include "vulkan/vulkan_result.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <type_traits>
@@ -170,8 +171,6 @@ void RockFieldRenderer::render(VkCommandBuffer cmd, const RockRenderContext& con
 
     Push push;
     std::memcpy(push.viewProj, &context.viewProj, sizeof(push.viewProj));
-    push.vertexAddress = params.vertexAddress;
-    push.instanceAddress = params.nearInstanceAddress;
     push.projectionScale[0] = context.projectionScale.x;
     push.projectionScale[1] = context.projectionScale.y;
     push.resolution[0] = context.resolution.x;
@@ -180,32 +179,50 @@ void RockFieldRenderer::render(VkCommandBuffer cmd, const RockRenderContext& con
     push.sunDirection[1] = context.sunDirection.y;
     push.sunDirection[2] = context.sunDirection.z;
 
-    // Near rocks: one instanced mesh draw + one distance-aware outline draw.
-    if (params.nearInstanceCount > 0 && params.indexCount > 0)
+    const std::uint32_t variants = std::min(params.variantCount, kMaxRockVariants);
+    std::uint32_t nearOffset = 0;
+    std::uint32_t farOffset = 0;
+    for (std::uint32_t v = 0; v < variants; ++v)
     {
-        vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0, sizeof(push), &push);
-        // The outline is an inverted hull: it is drawn FIRST so the solid
-        // rock covers it everywhere except the sliver that sticks out past
-        // the silhouette. Drawn afterwards it would paint over the crater
-        // floors - the hull is built from the smooth radial direction, so
-        // inside a concave crater its back faces sit in front of the rock
-        // and turn every pit into a black blob.
-        if (params.outline)
+        if (params.indexBuffer != VK_NULL_HANDLE && params.indicesPerVariant > 0)
         {
-            outline_->bindAndDraw(cmd, 0, params.indexCount, params.nearInstanceCount);
+            vkCmdBindIndexBuffer(cmd, params.indexBuffer,
+                                 static_cast<VkDeviceSize>(v) * params.indicesPerVariant *
+                                     sizeof(std::uint32_t),
+                                 VK_INDEX_TYPE_UINT32);
         }
-        mesh_->bindAndDraw(cmd, 0, params.indexCount, params.nearInstanceCount);
-    }
 
-    // Far rocks: one cheap impostor draw (no index buffer).
-    if (params.farInstanceCount > 0)
-    {
-        push.instanceAddress = params.farInstanceAddress;
-        vkCmdPushConstants(cmd, layout_, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0, sizeof(push), &push);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, impostor_->handle());
-        vkCmdDraw(cmd, 6, params.farInstanceCount, 0, 0);
+        const std::uint32_t nearCount = params.nearCounts[v];
+        if (nearCount > 0 && params.indicesPerVariant > 0)
+        {
+            push.vertexAddress = params.vertexAddress +
+                                 static_cast<std::uint64_t>(v) * params.verticesPerVariant * 32u;
+            push.instanceAddress = params.nearInstanceAddress +
+                                   static_cast<std::uint64_t>(nearOffset) * 64u;
+            vkCmdPushConstants(cmd, layout_,
+                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(push), &push);
+            // The outline is an inverted hull drawn FIRST so the solid rock
+            // covers it except for the sliver past the silhouette. Drawing
+            // it after the mesh would fill concave craters with black.
+            if (params.outline)
+                outline_->bindAndDraw(cmd, 0, params.indicesPerVariant, nearCount);
+            mesh_->bindAndDraw(cmd, 0, params.indicesPerVariant, nearCount);
+            nearOffset += nearCount;
+        }
+
+        const std::uint32_t farCount = params.farCounts[v];
+        if (farCount > 0)
+        {
+            push.instanceAddress = params.farInstanceAddress +
+                                   static_cast<std::uint64_t>(farOffset) * 64u;
+            vkCmdPushConstants(cmd, layout_,
+                               VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                               0, sizeof(push), &push);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, impostor_->handle());
+            vkCmdDraw(cmd, 6, farCount, 0, 0);
+            farOffset += farCount;
+        }
     }
 }
 

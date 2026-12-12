@@ -722,6 +722,12 @@ int main()
     float time = 0.0f;
     float accumulator = 0.0f;
     float hudTimer = 0.0f;
+    // Development-only FPS readout in the top-left HUD. Set to false to
+    // remove it before the demo is considered finished.
+    constexpr bool kShowFps = true;
+    float fpsWindow = 0.0f;
+    int fpsFrames = 0;
+    float displayFps = 0.0f;
     auto lastFrame = std::chrono::steady_clock::now();
 
     // Input carried across frames so taps and mouse deltas are never
@@ -738,6 +744,10 @@ int main()
     bool lastBoost = false;
     float radarRange = 2000.0f;
     bool mapVisible = false;
+    // A mouse press that begins on the main menu / map / station UI must not
+    // turn into a shot when that screen closes with the button still held.
+    bool suppressPrimaryFire = false;
+    bool suppressSecondaryFire = false;
     bool quitRequested = false;
     std::string selectedSystem = "sol";
     float cameraDist = 8.0f; // chase-camera distance (fixed for FOV zoom)
@@ -759,9 +769,25 @@ int main()
         }
 
         const auto now0 = std::chrono::steady_clock::now();
-        float frameDt = std::chrono::duration<float>(now0 - lastFrame).count();
+        const float rawDt = std::chrono::duration<float>(now0 - lastFrame).count();
+        float frameDt = rawDt;
         lastFrame = now0;
         frameDt = std::min(std::max(frameDt, 0.0f), 0.25f); // spiral-of-death guard
+
+        // Average over half a second so the readout is legible instead of
+        // flickering every frame. Uses the raw wall-clock delta, not the
+        // clamped simulation step, so a stall is reflected honestly.
+        if constexpr (kShowFps)
+        {
+            fpsWindow += rawDt;
+            ++fpsFrames;
+            if (fpsWindow >= 0.5f)
+            {
+                displayFps = static_cast<float>(fpsFrames) / fpsWindow;
+                fpsWindow = 0.0f;
+                fpsFrames = 0;
+            }
+        }
 
         const auto size = app->framebufferSize();
         if (app->isMinimized() || size.width == 0 || size.height == 0)
@@ -978,6 +1004,24 @@ int main()
             uiState.beginFrame(cursor.x, cursor.y,
                                app->mouseButtonPressed(starforge::MouseButton::Left));
             syncUiTracker(*app, uiTracker);
+
+            // Any hold that starts while a UI screen owns the mouse is
+            // poisoned for weapons until the button is released. This is
+            // evaluated before the menu/map click handlers below, so a
+            // Resume / map click cannot fire a shot on the following frame
+            // when flight mode and combatInput become live again.
+            const bool uiOwnsMouse = stationOpen || mapVisible || chatActive ||
+                                     flight.paused ||
+                                     flight.mode != starforge::game::FlightMode::Flight;
+            const bool leftDown = app->isMouseButtonDown(starforge::MouseButton::Left);
+            const bool rightDown = app->isMouseButtonDown(starforge::MouseButton::Right);
+            if (uiOwnsMouse)
+            {
+                suppressPrimaryFire = leftDown;
+                suppressSecondaryFire = rightDown;
+            }
+            if (!leftDown) suppressPrimaryFire = false;
+            if (!rightDown) suppressSecondaryFire = false;
         }
 
         // Proximity station prompt: register its two buttons before any other
@@ -1375,8 +1419,10 @@ int main()
             const starforge::game::RawVec3f reticleAim{
                 boltAim.x(), boltAim.y(), boltAim.z()};
             for (const auto& event : simulation.step(kSimStep, shipForward,
-                                                     combatInput && flight.firePrimary,
-                                                     combatInput && flight.fireSecondary,
+                                                     combatInput && !suppressPrimaryFire &&
+                                                         flight.firePrimary,
+                                                     combatInput && !suppressSecondaryFire &&
+                                                         flight.fireSecondary,
                                                      reticleOrigin, reticleAim))
             {
                 switch (event.type)
@@ -1618,8 +1664,9 @@ int main()
                                 .position = {stationOffset.x(), stationOffset.y(),
                                              stationOffset.z()}});
             targeting.setContacts(std::move(contacts));
-            targeting.tick(frameDt, flight.firePrimary && !flight.paused &&
-                                    !stationOpen && !flight.paused &&
+            targeting.tick(frameDt, flight.firePrimary && !suppressPrimaryFire &&
+                                    !flight.paused && !stationOpen && !mapVisible &&
+                                    !chatActive &&
                                     flight.mode == starforge::game::FlightMode::Flight);
             // Identification allows locking allies/neutrals/stations, but
             // never hand a non-hostile id to weapons as a firing solution.
@@ -1823,7 +1870,7 @@ int main()
         // The query radius matches the field's dissolve band exactly: every
         // rock the field generates inside the band has to reach the GPU, or
         // the ones the budget drops would pop back in while flying.
-        const auto visibleRocks = world.visibleAsteroids(2200.0);
+        const auto visibleRocks = world.visibleAsteroids(starforge::game::kRockFadeEnd);
         std::vector<const starforge::game::RawTransform*> sorted;
         sorted.reserve(visibleRocks.size());
         for (const auto& r : visibleRocks)
@@ -1949,7 +1996,8 @@ int main()
         rockContext.cameraPosition = eyeOffset;
         // Close rocks get the detailed cratered mesh; everything beyond
         // this uses the cheap impostor.
-        rockContext.lodDistance = 900.0f;        rockContext.outlineWidthPixels = 1.2f;
+        rockContext.lodDistance = static_cast<float>(starforge::game::kRockFadeStart);
+        rockContext.outlineWidthPixels = 1.2f;
         rockContext.outline = true;
         std::vector<starforge::AsteroidField::Instance> rockInstances;
         rockInstances.reserve(sorted.size());
@@ -1958,7 +2006,7 @@ int main()
             const double rdist = std::sqrt(rock->position.x * rock->position.x +
                                            rock->position.y * rock->position.y +
                                            rock->position.z * rock->position.z);
-            if (rdist > 2200.0) break;
+            if (rdist > starforge::game::kRockFadeEnd) break;
             // Stable per-entity seed: never derived from camera-relative
             // position, which changes as the ship flies and caused flicker.
             // The palette follows the reference art: warm tan, rust red,
@@ -1966,11 +2014,14 @@ int main()
             // fairly dark - the shader multiplies them by the light term,
             // so a mid-grey albedo ends up as white rock.
             const int palette = static_cast<int>(rock->seed % 4);
+            // Darker, higher-contrast families: the reference rocks are
+            // charcoal / iron-rust / ochre, not bright pastel pebbles. The
+            // shader multiplies by the light term, so keep the albedo low.
             const float tints[4][3] = {
-                {0.56f, 0.45f, 0.33f}, // tan sandstone
-                {0.50f, 0.27f, 0.18f}, // rust iron
-                {0.30f, 0.30f, 0.31f}, // basalt grey
-                {0.40f, 0.46f, 0.56f}}; // ice blue
+                {0.38f, 0.30f, 0.22f}, // ochre sandstone
+                {0.40f, 0.20f, 0.12f}, // rust iron
+                {0.20f, 0.21f, 0.23f}, // basalt charcoal
+                {0.27f, 0.33f, 0.44f}}; // slate blue
             starforge::AsteroidField::Instance instance;
             instance.position = {static_cast<float>(rock->position.x),
                                  static_cast<float>(rock->position.y),
@@ -2302,6 +2353,8 @@ int main()
             };
             hudText(28.0f, 24.0f, "THROTTLE", flight.throttle * 100.0f);
             hudText(28.0f, 48.0f, "SPEED", starforge::game::targetSpeed(flight));
+            if constexpr (kShowFps)
+                hudText(300.0f, 24.0f, "FPS", displayFps);
             // Shield / hull readouts live inside their bars.
             const float shield = simulation.playerShield();
             const float hull = simulation.playerHull();

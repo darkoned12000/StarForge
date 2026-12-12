@@ -221,8 +221,28 @@ std::vector<Crater> makeCraters(std::uint32_t seed, int count)
         // lower bound matters: a crater narrower than a couple of mesh
         // cells is invisible once the surface is tessellated, so the
         // smallest craters start wide enough to actually resolve.
-        c.radius = 0.30f + hash01(next()) * 0.42f;
-        c.depth = 0.07f + hash01(next()) * 0.11f;
+        // Size distribution: mostly small pits, a few medium bowls and a
+        // handful of large basins. The reference rocks are densely pitted,
+        // so the old 12 uniform craters read as a couple of smooth dimples.
+        const float u = hash01(next());
+        if (u < 0.70f)
+        {
+            const float f = u / 0.70f;
+            c.radius = 0.12f + 0.13f * f;
+            c.depth = 0.035f + 0.040f * f;
+        }
+        else if (u < 0.95f)
+        {
+            const float f = (u - 0.70f) / 0.25f;
+            c.radius = 0.25f + 0.20f * f;
+            c.depth = 0.075f + 0.060f * f;
+        }
+        else
+        {
+            const float f = (u - 0.95f) / 0.05f;
+            c.radius = 0.45f + 0.30f * f;
+            c.depth = 0.135f + 0.080f * f;
+        }
         craters.push_back(c);
     }
     return craters;
@@ -270,7 +290,26 @@ AsteroidMesh generateAsteroidMesh(float radius, std::uint32_t latSegments, std::
     const float p1 = sd * 6.2831853f;
     const float p2 = sd * 11.1f;
     const float p3 = sd * 3.7f;
-    const auto craters = makeCraters(seed, 12);
+    const auto craters = makeCraters(seed, 40);
+
+    // Feature directions for a faceted polyhedron approximation: the rock is
+    // carved from the intersection of half-spaces facing these directions,
+    // which gives real planar faces and sharp creases at their boundaries.
+    // Precomputed once per mesh (CPU-only, so the per-vertex cost is small).
+    struct Feature { float x, y, z; };
+    std::vector<Feature> features;
+    features.reserve(14);
+    {
+        std::uint32_t rng = seed * 2654435761u + 7u;
+        const auto next = [&rng]() { rng = hash32(rng); return rng; };
+        for (int i = 0; i < 14; ++i)
+        {
+            const float z = hash01(next()) * 2.0f - 1.0f;
+            const float phi = hash01(next()) * 6.2831853f;
+            const float r = std::sqrt(std::max(0.0f, 1.0f - z * z));
+            features.push_back({r * std::cos(phi), z, r * std::sin(phi)});
+        }
+    }
 
     // Per-vertex crater depth drives a cheap cavity term that the shader
     // turns into ambient occlusion, so pits read as shadowed hollows instead
@@ -298,10 +337,27 @@ AsteroidMesh generateAsteroidMesh(float radius, std::uint32_t latSegments, std::
             // +/-25% between neighbouring vertices, which read as a spiky,
             // jagged silhouette. The seed now only shifts the phase, so the
             // surface stays coherent while each rock keeps a unique shape.
-            const float lobe =
+            const float smoothLobe =
                 0.60f * std::sin(nx * 3.1f + p1) * std::cos(ny * 2.7f - p2) +
                 0.30f * std::sin(ny * 4.3f + nz * 2.1f + p2) +
                 0.20f * std::cos(nz * 3.7f - nx * 1.9f + p3);
+            // Ridged multifractal: 1 - |fbm| has sharp creases wherever the
+            // noise crosses zero. Blending it with the smooth lobes keeps a
+            // believable rounded bulk while adding the chiseled planar reads
+            // the reference rocks get from their fractured faces.
+            const float ridge =
+                1.0f - std::abs(fbm3(nx * 2.6f, ny * 2.6f, nz * 2.6f, seed + 31u, 4));
+            // Intersection of half-spaces: radius in direction n is
+            // min(planeDistance / dot(n, faceNormal)). Sharp planar facets.
+            float polyRadius = 1.4f;
+            for (const auto& f : features)
+            {
+                const float d = nx * f.x + ny * f.y + nz * f.z;
+                if (d > 0.18f) polyRadius = std::min(polyRadius, 0.86f / d);
+            }
+            const float facet = std::clamp((polyRadius - 0.955f) / 0.095f, -1.0f, 1.0f);
+            const float lobe = 0.38f * smoothLobe + 0.30f * (ridge * 2.0f - 1.0f) +
+                               0.32f * facet;
 
             // Mid-frequency lumps: value noise sampled on the unit sphere
             // so the detail is seamless across the pole.
@@ -316,19 +372,22 @@ AsteroidMesh generateAsteroidMesh(float radius, std::uint32_t latSegments, std::
             for (const auto& c : craters)
             {
                 const float dot = nx * c.dx + ny * c.dy + nz * c.dz;
-                // Angular distance from the crater centre.
-                const float ang = std::acos(std::clamp(dot, -1.0f, 1.0f));
-                if (ang >= c.radius)
+                // Compare cosines first: acos is only needed for the few
+                // craters that actually reach this vertex (40 per rock).
+                if (dot < std::cos(c.radius))
                 {
                     continue;
                 }
+                const float ang = std::acos(std::clamp(dot, -1.0f, 1.0f));
                 const float t = ang / c.radius;
                 // Bowl: deepest at the centre, fading to zero at the rim.
                 const float bowl = -c.depth * (1.0f - t * t) * (1.0f - t);
-                // Rim: a raised lip just inside the edge.
-                const float rimT = (t - 0.78f) / 0.22f;
-                const float rimMask = std::max(0.0f, 1.0f - rimT * rimT);
-                const float rim = c.depth * 0.42f * rimMask;
+                // Rim: a narrow, raised lip just inside the edge. The tight
+                // gaussian makes the pit edge read as a chipped lip instead
+                // of the soft rounded dimple the old quadratic mask gave.
+                const float rimT = (t - 0.82f) / 0.12f;
+                const float rimMask = std::exp(-2.0f * rimT * rimT);
+                const float rim = c.depth * 0.55f * rimMask;
                 crater += bowl + rim;
                 // Signed cavity term: positive inside the pit (ambient
                 // occlusion), negative on the raised lip (which catches

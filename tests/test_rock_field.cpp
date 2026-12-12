@@ -16,6 +16,7 @@
 #include "vulkan/vulkan_device.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -101,12 +102,28 @@ TEST_CASE("M15.0.8/15.0.9: instanced rocks tint + outline + impostor golden (T3)
     VkFormat depthFormat = findDepthFormat(context->physicalDevice());
     REQUIRE(depthFormat != VK_FORMAT_UNDEFINED);
 
-    auto mesh = environment::generateAsteroidMesh(1.0f, 12, 16, 3);
-    auto vertexBuffer = upload(*allocator, mesh.vertices.data(),
-                               mesh.vertices.size() * sizeof(float), BufferUsage::Storage);
+    // Generate four distinct variants into one concatenated vertex/index
+    // pair, exactly as RawAsteroidField does, so the golden exercises the
+    // per-variant batching path (not just the single-variant fallback).
+    constexpr std::uint32_t kVariants = 4;
+    std::vector<float> allVertices;
+    std::vector<std::uint32_t> allIndices;
+    for (std::uint32_t v = 0; v < kVariants; ++v)
+    {
+        auto variant = environment::generateAsteroidMesh(1.0f, 12, 16, v);
+        REQUIRE_FALSE(variant.vertices.empty());
+        allVertices.insert(allVertices.end(), variant.vertices.begin(), variant.vertices.end());
+        allIndices.insert(allIndices.end(), variant.indices.begin(), variant.indices.end());
+    }
+    const std::uint32_t verticesPerVariant =
+        static_cast<std::uint32_t>(allVertices.size() / 8u / kVariants);
+    const std::uint32_t indicesPerVariant =
+        static_cast<std::uint32_t>(allIndices.size() / kVariants);
+    auto vertexBuffer = upload(*allocator, allVertices.data(),
+                               allVertices.size() * sizeof(float), BufferUsage::Storage);
     REQUIRE(vertexBuffer.has_value());
-    auto indexBuffer = upload(*allocator, mesh.indices.data(),
-                              mesh.indices.size() * sizeof(std::uint32_t), BufferUsage::Index);
+    auto indexBuffer = upload(*allocator, allIndices.data(),
+                              allIndices.size() * sizeof(std::uint32_t), BufferUsage::Index);
     REQUIRE(indexBuffer.has_value());
 
     // Near ring (full mesh + outline) with three palette tints.
@@ -146,9 +163,23 @@ TEST_CASE("M15.0.8/15.0.9: instanced rocks tint + outline + impostor golden (T3)
         inst.seed = static_cast<std::uint32_t>(100 + i);
         far.push_back(inst);
     }
-    auto nearBuffer = upload(*allocator, near.data(), near.size() * sizeof(RockInstance), BufferUsage::Storage);
+    // Partition instances by seed (as the bridge does) and concatenate the
+    // buckets so each variant has one contiguous instance range.
+    std::array<std::vector<RockInstance>, kVariants> nearBuckets;
+    std::array<std::vector<RockInstance>, kVariants> farBuckets;
+    for (const auto& inst : near) nearBuckets[inst.seed % kVariants].push_back(inst);
+    for (const auto& inst : far) farBuckets[inst.seed % kVariants].push_back(inst);
+    std::vector<RockInstance> nearOrdered, farOrdered;
+    for (std::uint32_t v = 0; v < kVariants; ++v)
+    {
+        nearOrdered.insert(nearOrdered.end(), nearBuckets[v].begin(), nearBuckets[v].end());
+        farOrdered.insert(farOrdered.end(), farBuckets[v].begin(), farBuckets[v].end());
+    }
+    auto nearBuffer = upload(*allocator, nearOrdered.data(),
+                             nearOrdered.size() * sizeof(RockInstance), BufferUsage::Storage);
     REQUIRE(nearBuffer.has_value());
-    auto farBuffer = upload(*allocator, far.data(), far.size() * sizeof(RockInstance), BufferUsage::Storage);
+    auto farBuffer = upload(*allocator, farOrdered.data(),
+                            farOrdered.size() * sizeof(RockInstance), BufferUsage::Storage);
     REQUIRE(farBuffer.has_value());
 
     auto color = Image::create(*allocator, {
@@ -238,13 +269,18 @@ TEST_CASE("M15.0.8/15.0.9: instanced rocks tint + outline + impostor golden (T3)
     rctx.sunDirection = glm::normalize(math::Vec3f{0.4f, 0.6f, 1.0f});
     environment::RockDrawParams rparams;
     rparams.vertexAddress = (*vertexBuffer)->deviceAddress(device->device());
+    rparams.verticesPerVariant = verticesPerVariant;
+    rparams.indicesPerVariant = indicesPerVariant;
+    rparams.variantCount = kVariants;
     rparams.nearInstanceAddress = (*nearBuffer)->deviceAddress(device->device());
-    rparams.nearInstanceCount = static_cast<std::uint32_t>(near.size());
     rparams.farInstanceAddress = (*farBuffer)->deviceAddress(device->device());
-    rparams.farInstanceCount = static_cast<std::uint32_t>(far.size());
-    rparams.indexCount = static_cast<std::uint32_t>(mesh.indices.size());
+    for (std::uint32_t v = 0; v < kVariants; ++v)
+    {
+        rparams.nearCounts[v] = static_cast<std::uint32_t>(nearBuckets[v].size());
+        rparams.farCounts[v] = static_cast<std::uint32_t>(farBuckets[v].size());
+    }
+    rparams.indexBuffer = (*indexBuffer)->handle();
     rparams.outline = true;
-    vkCmdBindIndexBuffer(cmd, (*indexBuffer)->handle(), 0, VK_INDEX_TYPE_UINT32);
     field->render(cmd, rctx, rparams);
     vkCmdEndRendering(cmd);
 

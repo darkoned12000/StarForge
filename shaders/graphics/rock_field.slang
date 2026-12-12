@@ -94,11 +94,13 @@ float4 fragmentMain(VSOutput input) : SV_Target
 
     float3 n = normalize(input.normal);
 
-    // Object-space surface detail: fine grain for the bump, plus a
-    // mid-frequency mottle that varies the albedo so the rock does not read
-    // as one flat colour.
+    // Object-space surface detail: two octaves of grain (coarse chips plus
+    // fine pitting) for the bump and albedo, plus a mid-frequency mottle.
+    // The lighting mix below is deliberately left alone - the hard cel bands
+    // and ink hatches tried earlier flattened the relief and were rejected.
     float3 gp = input.localPos * 8.5f + float(input.seed) * 0.23f;
-    float grit = rockNoise3(gp);
+    float grit = 0.70f * rockNoise3(gp) +
+                 0.30f * rockNoise3(input.localPos * 19.0f + float(input.seed) * 0.41f);
     float3 mp = input.localPos * 3.1f + float(input.seed) * 0.11f;
     float mottle = rockNoise3(mp);
 
@@ -108,7 +110,7 @@ float4 fragmentMain(VSOutput input) : SV_Target
     float3 r1 = cross(dpy, n), r2 = cross(n, dpx);
     float det = dot(dpx, r1);
     if (abs(det) > 1e-8f)
-        n = normalize(abs(det) * n - 0.30f * sign(det) * (dhx * r1 + dhy * r2));
+        n = normalize(abs(det) * n - 0.35f * sign(det) * (dhx * r1 + dhy * r2));
 
     float3 L = normalize(pc.sunDirection);
     float ndl = dot(n, L);
@@ -141,7 +143,13 @@ float4 fragmentMain(VSOutput input) : SV_Target
 
     // Mid-frequency albedo mottle keeps large flat faces from reading as
     // one flat colour.
-    float3 color = base * shade * ao * (0.85f + 0.30f * mottle);
+    float3 color = base * shade * ao * (0.82f + 0.30f * mottle) *
+                   (0.90f + 0.20f * grit);
+    // Painterly temperature split: cool bounce in the shadowed hemisphere,
+    // warm key on lit facets. Kept subtle so the cel bands still read.
+    const float keyMix = saturate(ndl * 0.5f + 0.5f);
+    color *= lerp(float3(0.82f, 0.88f, 1.05f),
+                  float3(1.10f, 1.03f, 0.92f), keyMix);
     // Raised crater lips get a warm kick where the sun actually reaches
     // them, which is what makes the pits read as carved rather than dirty.
     color += base * rimLight * saturate(ndl * 0.5 + 0.5) * 0.55;
@@ -149,7 +157,7 @@ float4 fragmentMain(VSOutput input) : SV_Target
     // Cool rim on the lit side only, matching the ship/planet lighting.
     float3 V = normalize(-input.worldPos);
     float rim = pow(1.0f - saturate(dot(n, V)), 3.0f) * smoothstep(-0.15f, 0.35f, ndl);
-    color += float3(0.35f, 0.55f, 0.85f) * rim * 0.30f;
+    color += float3(0.35f, 0.55f, 0.85f) * rim * 0.38f;
 
     return float4(outputColor(color), 1.0f);
 }

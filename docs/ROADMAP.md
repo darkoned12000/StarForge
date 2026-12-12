@@ -1535,6 +1535,49 @@ layout and a station portrait. Verification: 78/78 headless GPU tests,
 targeted CPU suites green, 60 s live run with zero GPUVM faults or device
 losses.
 
+### M17.6 – Asteroid Field Fidelity (asteroidupg, 2026-11-23)
+
+- **Goal:** close the visual gap between the current smooth toon "potatoes"
+  and the reference concept art: dark, heavily cratered, chiseled boulders
+  with sharp rims, granular surface detail, dramatic warm/cool lighting, and
+  a few genuinely massive rocks near the flight path.
+- **Proof:** refreshed `rock_field_128.png` golden reviewed visually against
+  the reference at every phase; 78/78 headless GPU tests; T1 mesh-determinism
+  tests; 60 s live run with zero validation errors.
+- **Constraints learned from the rejected first attempt:** keep the existing
+  ~55% smooth-light mix. Hard cel bands, `fwidth` crease ink and cross-hatching
+  were tried and visibly worsened the rocks — do not reintroduce them. Keep
+  the instanced single-draw tiers, fixed buffers, LOD impostors and outline,
+  and keep mesh generation deterministic and bit-identical per seed.
+
+| Step | Deliverable | Verified by | Done when |
+|------|-------------|-------------|-----------|
+| 17.6.1 ✅ | Geometry: 4–8 distinct baked mesh variants, ridged-facet displacement, 40 mixed-size craters with sharp raised rims, instances partitioned into per-variant batches | T1 + T3 + golden | Done: `generateAsteroidMesh` now blends smooth lobes, ridged multifractal and a 14-face half-space polyhedron, with 40 craters (small/medium/large tiers, gaussian raised lips); the bridge bakes `variantCount` (4 in-game) concatenated meshes and partitions instances into per-variant near/far buckets drawn as batches. Golden refreshed and reviewed; 78/78 GPU tests, live run clean |
+| 17.6.2 ✅ | Surface shader: two-octave grain driving the existing screen-space bump (0.35) and albedo, smooth-light mix untouched | T3 + golden | Done: `rock_field.slang` blends coarse chips + fine pitting into the bump and multiplies albedo by the grain; golden shows finer relief with no posterized bands; 78/78 GPU tests |
+| 17.6.3 ✅ | Palette, light and scale: darker high-contrast tints, subtle warm key + cool fill, stronger rim, wider size distribution | T5 + visual review | Done: game palette darkened to ochre/rust/charcoal/slate, shader adds a gentle temperature split and 0.38 rim, `maxScale` raised 26→55 m so the power-law generator yields a few massive boulders; 78/78 GPU tests, live run clean. Final visual confirmation is via user playtest |
+| 17.6.4 N/A | Optional crease accents — skipped deliberately | Review | Skipped: the earlier hard-band + `fwidth` crease-ink attempt visibly worsened the rocks and was reverted. Phases 1–3 already deliver crisper relief via real geometry and grain; adding ink would risk the same regression. Revisit only if playtest still wants a stylized edge |
+
+**Playtest follow-up (2026-11-23):** mounted chunk rocks were arriving at
+full opacity the instant they entered the draw radius while only procedural
+field rocks dissolved, so flying toward a rock made it pop in.
+`GameWorld::visibleAsteroids` now applies one shared distance dissolve to
+every rock source (authored, mounted chunks and procedural field), and the
+band was widened to 650–2200 m with the mesh/impostor LOD boundary aligned at
+650 m, so a rock resolves from a faint silhouette into solid mass as the ship
+closes in. A development FPS readout was added to the top-left HUD
+(`kShowFps` in `apps/game/main.cpp`, trivially removable). Verification:
+78/78 GPU tests, clean 30 s live run.
+
+**Pop-in follow-up (2026-11-23, user feedback):** the dissolve was already
+applied but small rocks (power-law sizes) are sub-pixel at 1500 m, so they
+were effectively invisible until close and appeared to materialise at
+400–800 m. `rock_impostor.slang` now enforces a ~2.5 px minimum screen-space
+radius so a distant rock reads as a faint silhouette, and the dissolve band
+was extended to 2400 m (field keep radius 2900 m, ~13k instances, still
+inside the 16384 budget). Clicking the main menu or map screen no longer
+fires the guns: a mouse hold that begins while any UI screen owns the cursor
+is suppressed for weapons and target locking until the button is released.
+
 
 ### M18 – Persistence
 

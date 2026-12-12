@@ -46,6 +46,17 @@ struct RawTransform
     float fade = 1.0f;
 };
 
+// Asteroid visibility band, shared by streaming and rendering so the two can
+// never drift apart: rocks are fully solid inside the start radius and
+// dissolve to nothing by the end radius. The detailed mesh / impostor LOD
+// boundary sits at the start radius, so the switch happens while a rock is
+// still a faint silhouette.
+inline constexpr double kRockFadeStart = 650.0;
+inline constexpr double kRockFadeEnd = 2400.0;
+// Cells stay loaded a little past the fade band so a rock that is still
+// fading out does not lose its source cell before it has dissolved.
+inline constexpr double kRockKeepRadius = 2900.0;
+
 // Owning wrapper around the ECS world with one player ship.
 // The ship always exists; this keeps the game loop simple.
 class GameWorld

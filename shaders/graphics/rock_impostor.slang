@@ -52,6 +52,16 @@ VSOutput vertexMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID
     float4 clip = mul(pc.viewProj, float4(inst.posScale.xyz, 1.0));
     float radius = inst.posScale.w;
     float2 offset = corner * radius * pc.projectionScale / max(clip.w, 1e-3);
+    // Most rocks are small (power-law sizes), so at 1500 m they are barely a
+    // pixel across even though the distance dissolve has already started.
+    // They then appear to "materialise" only once close enough to cover a few
+    // pixels. Give every impostor a minimum screen-space radius so a distant
+    // rock reads as a faint silhouette and resolves gradually instead.
+    // 1 pixel = 2 / resolution.y in NDC.
+    const float minRadiusNdc = 5.0f / max(pc.resolution.y, 1.0f); // ~2.5 px radius
+    const float ndcRadius = length(offset);
+    if (ndcRadius < minRadiusNdc)
+        offset *= minRadiusNdc / max(ndcRadius, 1e-6f);
     clip.xy += offset;
 
     VSOutput out;

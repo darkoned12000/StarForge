@@ -71,16 +71,11 @@ inline constexpr double kRockCellSize = 256.0;
 // density below, kRockFadeEnd holds roughly 8000 rocks, comfortably inside
 // the 16384 instance budget.
 //
-// The band starts where the detailed mesh ends (kRockLodDistance), so a
-// rock crosses from "flat impostor" to "cratered mesh" exactly as it
-// becomes fully solid - no visible pop at the LOD boundary.
-inline constexpr double kRockFadeStart = 900.0;
-inline constexpr double kRockFadeEnd = 2200.0;
-// Cells are kept loaded slightly beyond the fade band so a rock that is
-// still fading out does not lose its cell before it has dissolved.
-inline constexpr double kRockKeepRadius = 2700.0;
-// Distance beyond which a rock is not worth drawing at all.
-inline constexpr double kRockDrawRadius = 2200.0;
+// The band starts where the detailed mesh ends (rockContext.lodDistance in
+// main.cpp), so a rock crosses from "flat impostor" to "cratered mesh"
+// exactly as it becomes fully solid - no visible pop at the LOD boundary.
+// The visibility band (kRockFadeStart/kRockFadeEnd/kRockKeepRadius) lives in
+// game_bridge.hpp so the render side uses the exact same radii.
 // Field rocks carry this bit in their render seed so the damage path can
 // tell them apart from ECS entities (whose seed is a small entity index).
 inline constexpr std::uint32_t kFieldRockSeedBit = 0x8000'0000u;
@@ -131,7 +126,10 @@ struct GameWorld::Impl
             .cellSize = kRockCellSize,
             .rocksPerCell = 3.0f,
             .minScale = 3.0f,
-            .maxScale = 26.0f,
+            // Wider size distribution: the power-law generator now produces
+            // a few genuinely massive boulders as well as small pebbles,
+            // matching the scale variety of the reference field.
+            .maxScale = 55.0f,
             .fadeStart = kRockFadeStart,
             .fadeEnd = kRockFadeEnd,
         }};
@@ -619,6 +617,16 @@ std::vector<RawTransform> GameWorld::visibleAsteroids(double radiusMetres) const
     }
     const auto& shipPos = impl_->ship.get<ecs::Transform>().position;
     const double rSq = radiusMetres * radiusMetres;
+    // The same dissolve band is applied to EVERY rock source, not just the
+    // procedural field. Mounted ECS chunks previously arrived with fade=1,
+    // so a rock appeared fully solid the instant it entered the draw radius
+    // - the visible pop the pilot reported. Now every rock fades in from a
+    // faint silhouette at the outer edge to full opacity inside the band.
+    const auto fadeAt = [](double dist) {
+        return 1.0 - std::clamp((dist - kRockFadeStart) /
+                                    (kRockFadeEnd - kRockFadeStart),
+                                0.0, 1.0);
+    };
     auto consider = [&](flecs::entity entity) {
         if (!entity.is_alive() || !entity.has<ecs::Transform>())
         {
@@ -631,12 +639,18 @@ std::vector<RawTransform> GameWorld::visibleAsteroids(double radiusMetres) const
         {
             return;
         }
+        const double fade = fadeAt(std::sqrt(dSq));
+        if (fade <= 0.0)
+        {
+            return;
+        }
         result.push_back(RawTransform{
             .position = RawVec3d{rel.x, rel.y, rel.z},
             .orientation = RawVec4f{t.orientation.x, t.orientation.y, t.orientation.z,
                                      t.orientation.w},
             .scale = t.scale,
             .seed = static_cast<std::uint32_t>(entity.raw_id()),
+            .fade = static_cast<float>(fade),
         });
     };
     for (const auto entity : impl_->authored)
@@ -684,12 +698,8 @@ std::vector<RawTransform> GameWorld::visibleAsteroids(double radiusMetres) const
         {
             continue;
         }
-        const double dist = std::sqrt(dSq);
-        // Dissolve the rock out over the outer band of the field so it
-        // fades away instead of popping into existence at the boundary.
-        const double fade = 1.0 - std::clamp((dist - kRockFadeStart) /
-                                                  (kRockFadeEnd - kRockFadeStart),
-                                              0.0, 1.0);
+        // Same shared dissolve band as the mounted-chunk rocks above.
+        const double fade = fadeAt(std::sqrt(dSq));
         if (fade <= 0.0)
         {
             continue;
