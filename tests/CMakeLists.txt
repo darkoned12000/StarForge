@@ -216,6 +216,7 @@ add_executable(starforge_gpu_tests
     test_golden_toon.cpp
     test_toon_showcase.cpp
     test_hdr_pipeline.cpp
+    test_hdr_resolve.cpp
     test_toon_crease.cpp
     test_hud.cpp
     test_ui_render.cpp

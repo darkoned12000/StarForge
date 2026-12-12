@@ -19,7 +19,7 @@ struct PushConstants
     float vignette;       // 0..~0.5 corner darkening
     uint  mode;           // 0 = ACES (Narkowicz), 1 = Khronos PBR Neutral
     uint  frame;          // animates the dither pattern
-    float pad0;
+    float aaStrength;     // FXAA blend: 0 disables, 1 = full
     float pad1;
     float pad2;
 };
@@ -82,21 +82,74 @@ float ign(float2 pixel, uint frame)
     return frac(52.9829189f * frac(dot(pixel, float2(0.06711056f, 0.00583715f))));
 }
 
-[shader("fragment")]
-float4 fragmentMain(VSOutput input) : SV_Target
+float lumaOf(float3 c)
 {
-    float3 hdr = sceneTex.SampleLevel(sceneSampler, input.uv, 0).rgb;
+    return dot(c, float3(0.299f, 0.587f, 0.114f));
+}
+
+// One resolved sample: scene + bloom, exposure, vignette and tonemapping.
+// FXAA needs to compare final (perceptual) colours, so every tap runs this.
+float3 shade(float2 uv)
+{
+    float3 hdr = sceneTex.SampleLevel(sceneSampler, uv, 0).rgb;
     // Bloom passes use the same flipped-viewport V convention as scene/resolve,
     // so bloom is already orientation-matched to the scene.
-    float3 bloom = bloomTex.SampleLevel(bloomSampler, input.uv, 0).rgb;
-
+    float3 bloom = bloomTex.SampleLevel(bloomSampler, uv, 0).rgb;
     float3 color = (hdr + bloom * pc.bloomStrength) * pc.exposure;
 
-    float2 centered = input.uv * 2.0 - 1.0;
+    float2 centered = uv * 2.0 - 1.0;
     float vig = 1.0 - pc.vignette * dot(centered, centered) * 0.5;
     color *= saturate(vig);
 
-    color = (pc.mode == 0u) ? tonemapACES(color) : tonemapPBRNeutral(color);
+    return (pc.mode == 0u) ? tonemapACES(color) : tonemapPBRNeutral(color);
+}
+
+// FXAA (Lottes, console variant): detect edges on luma, then blend along the
+// locally dominant edge direction. Runs before the UI, so HUD text and panels
+// stay crisp while geometry silhouette steps are smoothed.
+float3 fxaa(float2 uv, float2 texel, float3 center)
+{
+    float3 nw = shade(uv + float2(-1.0f, -1.0f) * texel);
+    float3 ne = shade(uv + float2( 1.0f, -1.0f) * texel);
+    float3 sw = shade(uv + float2(-1.0f,  1.0f) * texel);
+    float3 se = shade(uv + float2( 1.0f,  1.0f) * texel);
+    float3 n  = shade(uv + float2( 0.0f, -1.0f) * texel);
+    float3 s  = shade(uv + float2( 0.0f,  1.0f) * texel);
+    float3 w  = shade(uv + float2(-1.0f,  0.0f) * texel);
+    float3 e  = shade(uv + float2( 1.0f,  0.0f) * texel);
+
+    float lM  = lumaOf(center);
+    float lN  = lumaOf(n),  lS  = lumaOf(s),  lW  = lumaOf(w),  lE  = lumaOf(e);
+    float lNW = lumaOf(nw), lNE = lumaOf(ne), lSW = lumaOf(sw), lSE = lumaOf(se);
+
+    float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));
+    float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));
+    if (lMax - lMin < max(0.0312f, lMax * 0.125f))
+        return center; // flat area: no blending
+
+    float2 dir;
+    dir.x = -((lNW + lNE) - (lSW + lSE));
+    dir.y =  ((lNW + lSW) - (lNE + lSE));
+    float dirReduce = max((lNW + lNE + lSW + lSE) * (0.25f / 8.0f), 1.0f / 128.0f);
+    float rcpDirMin = 1.0f / (min(abs(dir.x), abs(dir.y)) + dirReduce);
+    dir = clamp(dir * rcpDirMin, float2(-8.0f, -8.0f), float2(8.0f, 8.0f)) * texel;
+
+    float3 a = 0.5f * (shade(uv + dir * (1.0f / 3.0f - 0.5f)) +
+                      shade(uv + dir * (2.0f / 3.0f - 0.5f)));
+    float3 b = a * 0.5f + 0.25f * (shade(uv + dir * -0.5f) + shade(uv + dir * 0.5f));
+    float lB = lumaOf(b);
+    return (lB < lMin || lB > lMax) ? a : b;
+}
+
+[shader("fragment")]
+float4 fragmentMain(VSOutput input) : SV_Target
+{
+    // One texel in UV space, straight from the fullscreen-triangle derivatives.
+    float2 texel = abs(ddx(input.uv)) + abs(ddy(input.uv));
+
+    float3 color = shade(input.uv);
+    if (pc.aaStrength > 0.0f)
+        color = lerp(color, fxaa(input.uv, texel, color), saturate(pc.aaStrength));
 
     float3 g = pow(max(color, 0.0), 1.0 / 2.2);
     g += (ign(input.position.xy, pc.frame) - 0.5) / 255.0;

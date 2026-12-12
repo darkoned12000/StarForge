@@ -483,7 +483,7 @@ Renderer::renderFrame(const ClearColor& clearColor, const RecordFn& record, cons
                 float vignette;
                 std::uint32_t mode;
                 std::uint32_t frame;
-                float pad0;
+                float aaStrength;
                 float pad1;
                 float pad2;
             } push{};
@@ -492,6 +492,8 @@ Renderer::renderFrame(const ClearColor& clearColor, const RecordFn& record, cons
             push.vignette = 0.15f;
             push.mode = 1u; // PBR Neutral: preserves stylized palette
             push.frame = impl->hdrFrameCounter++ & 63u;
+            // FXAA lives in the resolve pass, before the UI is drawn.
+            push.aaStrength = 1.0f;
             const VkImageView bloomView = (frameIndex < impl->hdrFrames.size() && impl->hdrFrames[frameIndex].bloomAView)
                                               ? impl->hdrFrames[frameIndex].bloomAView->handle()
                                               : VK_NULL_HANDLE;
