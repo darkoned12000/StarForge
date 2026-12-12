@@ -1649,6 +1649,48 @@ is suppressed for weapons and target locking until the button is released.
   ship handling belongs to the game layer, not the content-streaming
   milestone. The player-controlled counterpart is M15.0 (First Flight).
 
+## Engine improvement plan (2026-12 inspection)
+
+Context: a full-tree inspection after a development break, measured against
+the concept art in `screenshots/concept_art{1,2,3}.png`. The foundations are
+not the problem - precision, deterministic streaming, GPU-driven rendering,
+the public API and the game loop are real and tested. The gap to the concept
+art is the layer between "correct renderer" and "illustrated look": light,
+material, post and content density. Items are ordered by visual payoff per
+unit of work; each names an owner so it is not lost.
+
+### Landed during the inspection (2026-12-11)
+
+| Item | Verified by | Note |
+|------|-------------|------|
+| FXAA in the HDR resolve pass | T2 `test_hdr_resolve` | Edge detection on tonemapped luma, directional blend, flat-area early-out. Runs before the UI pass so HUD text stays crisp. `aaStrength` lives in the existing 32-byte push block. |
+| Flecs 4.2 locked-table crash fix | T1 full CPU suite | `syncPhysicsToEcs` was adding `Velocity` while iterating; updates are now collected and applied after the query. The suite previously aborted at `test_ai_exit_proof` and never ran 421 of 437 cases. |
+| CPU-test Vulkan-loader gate | `cpu_tests_no_vulkan_runtime` | The linker recorded `libvulkan` as `DT_NEEDED` despite no Vulkan symbol use; `--as-needed` on `starforge_tests` restores the M5 Phase 1 guarantee. |
+| Rock visibility-band unification | T1/T3 | `kRockFadeStart`/`kRockFadeEnd` now live in `game_bridge.hpp` and drive the draw radius, sort cutoff and LOD boundary, so the 2400 m dissolve can no longer be clipped at 2200 m. |
+
+### Prioritised improvements
+
+| Priority | Item | Why it matters | Owner |
+|----------|------|----------------|-------|
+| P0 | **Cascaded sun shadow maps**: depth-only pass into D32, a few PCF taps folded into the toon bands | Nothing casts a shadow today, so every object floats and the frame lacks contact and occlusion. Stepped toon shadows match the art direction and fit the existing frame headroom. Biggest depth win available. | M19 pre-gate |
+| P0 | **Punctual lights** for engines, muzzle flashes, impacts, explosions and station beacons: a small BDA light buffer with toon-ramped falloff in `toon.slang` | The scene is lit by one directional light plus a hemispheric fill. Local glow is what makes the concept-art frames feel alive. | M17.5/M19 |
+| P0 | **M18 persistence** | A game without save/load is still a demo. | M18 |
+| P1 | **Environment IBL**: bake the nebula/starfield into a small cubemap and use it as the ambient term | Replaces the documented hemispheric approximation and ties ships and rocks to the coloured environment. | M9.5/M8 residual |
+| P1 | **Material depth**: normal maps, roughness/spec masks, and emissive-map binding in the glTF decoder | Textures are albedo-only today; rocks and hulls cannot show fine surface response. | M17 extension |
+| P1 | **Nebula depth**: two or three parallax layers (or a half-res raymarch) instead of one flat fullscreen FBM | The concept-art nebula has volume and hot cores; the current one reads as wallpaper. | M8 residual |
+| P1 | **Post identity**: screen-space god rays from the sun, engine/lens streaks, a graded LUT and a tuned bloom threshold | Cheap in the existing HDR resolve chain and does much of the "anime space" heavy lifting. | M9.5 residual |
+| P1 | **Content density pass** against the concept art: clustered asteroid distribution, larger hero rocks, planet scale/rings, more ship and station silhouettes | Concept art is dense; the field is sparse. Complements the lighting work. | M17.6/M19 |
+| P2 | **HUD typography**: SDF/vector font and thinner panel chrome | The bitmap font and chunky panels date an otherwise strong UI. | M16 |
+| P2 | **Camera feel**: banking chase cam, FOV kick on boost, speed streaks | Presence and speed are mostly camera language, not geometry. | M15.0 |
+| P2 | **Split `apps/game/main.cpp`** (~3.3k lines) into systems before it grows further | Maintenance; the UI modules are already split out. | Game layer |
+| P2 | **Physics-island boundary stress test (11.6)** | The only open M11 item; boundary transfers are untested. | M11 |
+| P2 | **Planet terrain displacement + LOD seam skirts** | Already an M19 pre-slice gate; toon outlines make seams obvious. | M7 residual |
+| P3 | **M5.5 leftovers**: Chase-Lev deques, task-storage reclamation, real epoch deletion | Performance headroom, not correctness. | M5.5 |
+| P3 | **M20 audio fidelity** | Nice-to-have until gameplay needs mixed SFX. | M20 |
+
+These are additive to, not a replacement for, the External review
+follow-ups table below.
+
 ## External review follow-ups (2026-11, prioritised backlog)
 
 Source: ChatGPT repo review (two passes, Nov 2026). Nothing here reopens
