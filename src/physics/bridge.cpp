@@ -240,8 +240,17 @@ void registerBodyCleanup(ecs::Ecs& world, PhysicsWorld& physics)
 void syncPhysicsToEcs(ecs::Ecs& world, PhysicsWorld& physics, const spatial::WorldPosition& camera)
 {
     auto& bodyInterface = physics.system().GetBodyInterface();
+    // Flecs 4.2 locks the tables an iterator is walking, so adding a
+    // component during iteration aborts (a "move" on a locked table).
+    // Publish velocity after the query instead of inside it.
+    struct VelocityUpdate
+    {
+        flecs::entity entity;
+        ecs::Velocity velocity;
+    };
+    std::vector<VelocityUpdate> updates;
     world.world().query<ecs::Transform&, const PhysicsBody>().each(
-        [&bodyInterface, &camera](flecs::entity entity, ecs::Transform& transform, const PhysicsBody& body) {
+        [&bodyInterface, &camera, &updates](flecs::entity entity, ecs::Transform& transform, const PhysicsBody& body) {
             JPH::RVec3 position;
             JPH::Quat rotation;
             bodyInterface.GetPositionAndRotation(body.body.id, position, rotation);
@@ -260,9 +269,13 @@ void syncPhysicsToEcs(ecs::Ecs& world, PhysicsWorld& physics, const spatial::Wor
                 }
                 velocity.linear = math::Vec3d{static_cast<double>(linear.GetX()), static_cast<double>(linear.GetY()),
                                               static_cast<double>(linear.GetZ())};
-                entity.set<ecs::Velocity>(velocity);
+                updates.push_back({entity, velocity});
             }
         });
+    for (const auto& update : updates)
+    {
+        update.entity.set<ecs::Velocity>(update.velocity);
+    }
 }
 
 } // namespace starforge::physics
