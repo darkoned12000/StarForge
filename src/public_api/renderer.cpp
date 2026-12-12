@@ -2,11 +2,14 @@
 #include "renderer_impl.hpp"
 
 #include "application_impl.hpp"
+#include "convert.hpp"
+#include "shadow_bridge.hpp"
 #include "shader_dir.hpp"
 #include "core/log.hpp"
 #include "vulkan/vulkan_retirement.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -183,6 +186,22 @@ std::expected<void, std::string> RendererInternalAccess::createHdrResources(Rend
     impl.allocator = std::make_unique<gpu_resources::Allocator>(std::move(*allocator));
 
     const std::uint32_t framesInFlight = impl.frameRenderer->framesInFlight();
+
+    // Sun shadow maps (ADR-0015): three cascades, one array per frame in
+    // flight so a recording frame never overwrites a map another frame is
+    // still sampling.
+    constexpr std::uint32_t kShadowCascades = 3;
+    constexpr std::uint32_t kShadowResolution = 2048;
+    auto shadowMap = vulkan::ShadowMap::create({
+        .physicalDevice = impl.context->physicalDevice(),
+        .device = impl.device->device(),
+        .resolution = kShadowResolution,
+        .cascadeCount = kShadowCascades,
+        .frameCount = framesInFlight,
+    });
+    if (!shadowMap) return std::unexpected(shadowMap.error());
+    impl.shadowMap = std::make_unique<vulkan::ShadowMap>(std::move(*shadowMap));
+
     impl.hdrFrames.clear();
     impl.hdrFrames.reserve(framesInFlight);
     impl.hdrColorImages.assign(framesInFlight, VK_NULL_HANDLE);
@@ -331,6 +350,13 @@ std::expected<Renderer::FrameResult, std::string> Renderer::renderClearedFrame(c
 std::expected<Renderer::FrameResult, std::string>
 Renderer::renderFrame(const ClearColor& clearColor, const RecordFn& record, const RecordFn& uiRecord)
 {
+    return renderFrame(clearColor, record, uiRecord, SunShadowFrame{});
+}
+
+std::expected<Renderer::FrameResult, std::string>
+Renderer::renderFrame(const ClearColor& clearColor, const RecordFn& record, const RecordFn& uiRecord,
+                      const SunShadowFrame& shadows)
+{
     if (!impl_)
     {
         return std::unexpected("Renderer is moved-from");
@@ -344,6 +370,55 @@ Renderer::renderFrame(const ClearColor& clearColor, const RecordFn& record, cons
 
     vulkan::FrameRenderer::OffscreenSceneTarget hdrTarget;
     const bool hdrActive = impl_->hdrEnabled && !impl_->hdrFrames.empty() && impl_->tonemap;
+
+    // Sun shadows (ADR-0015): fit the cascades and fill this frame's matrix
+    // buffer. Only the HDR path has an offscreen target to hang the
+    // depth-only pass on.
+    std::uint32_t shadowCascadeCount = 0;
+    std::uint32_t shadowFrameSlot = 0;
+    std::array<float, vulkan::ShadowMap::kMaxCascades * 16> shadowWorldMatrices{};
+    vulkan::FrameRenderer::OffscreenSceneTarget::ShadowPass shadowPass;
+    std::array<VkImage, 8> shadowFrameImages{};
+    if (hdrActive && shadows.record && impl_->shadowMap && impl_->shadowMap->valid())
+    {
+        public_api_bridge::RawSunShadowConfig rawConfig;
+        rawConfig.cascadeCount = shadows.cascadeCount;
+        rawConfig.resolution = impl_->shadowMap->resolution();
+        rawConfig.shadowDistance = shadows.shadowDistance;
+        const float aspect =
+            shadows.aspect > 0.0f
+                ? shadows.aspect
+                : static_cast<float>(impl_->app->framebufferSize().width) /
+                      std::max(1.0f, static_cast<float>(impl_->app->framebufferSize().height));
+        const auto raw = public_api_bridge::computeSunShadowCascades(
+            rawConfig, public_api_convert::toRaw(shadows.cameraView), shadows.fovYRadians, aspect,
+            public_api_convert::toRaw(shadows.sunDirection));
+        shadowCascadeCount = raw.count;
+        if (shadowCascadeCount > 0)
+        {
+            shadowFrameSlot = impl_->frameRenderer->currentFrameIndex();
+            auto* matrices = impl_->shadowMap->mappedMatrices(shadowFrameSlot);
+            const math::Mat4f inverseView = math::inverse(shadows.cameraView);
+            for (std::uint32_t i = 0; i < shadowCascadeCount; ++i)
+            {
+                const math::Mat4f lightWorld = public_api_convert::fromRaw(raw.lightViewProj[i]);
+                // Receivers give the shader view-space positions, so the
+                // cascade matrix is pre-composed with the inverse view.
+                const math::Mat4f lightViewSpace = lightWorld * inverseView;
+                for (std::size_t column = 0; column < 4; ++column)
+                {
+                    for (std::size_t row = 0; row < 4; ++row)
+                    {
+                        matrices[i].viewProj[column * 4 + row] = lightViewSpace.columns[column][row];
+                        shadowWorldMatrices[i * 16 + column * 4 + row] = lightWorld.columns[column][row];
+                    }
+                }
+                matrices[i].split[0] = raw.splitNear[i];
+                matrices[i].split[1] = raw.splitFar[i];
+            }
+            impl_->shadowMap->flushMatrices(shadowFrameSlot);
+        }
+    }
     if (hdrActive)
     {
         hdrTarget.colorImages = impl_->hdrColorImages.data();
@@ -513,11 +588,46 @@ Renderer::renderFrame(const ClearColor& clearColor, const RecordFn& record, cons
                 uiRecord(uiContext);
             }
         };
+
+        // Depth-only caster pass per cascade, before the scene pass.
+        if (shadowCascadeCount > 0 && impl_->shadowMap)
+        {
+            for (std::uint32_t f = 0;
+                 f < impl_->shadowMap->frameCount() && f < shadowFrameImages.size(); ++f)
+            {
+                shadowFrameImages[f] = impl_->shadowMap->image(f);
+            }
+            shadowPass.cascadeCount = shadowCascadeCount;
+            shadowPass.extent = {impl_->shadowMap->resolution(), impl_->shadowMap->resolution()};
+            shadowPass.frameImages = shadowFrameImages.data();
+            shadowPass.layerViews = impl_->shadowMap->layerViews();
+            shadowPass.layerViewStride = impl_->shadowMap->cascadeCount();
+            shadowPass.lightViewProj = shadowWorldMatrices.data();
+            shadowPass.record = [&shadows](VkCommandBuffer cmd, VkExtent2D extent,
+                                           std::uint32_t cascade, const float* lightViewProj) {
+                FrameContext frameContext;
+                frameContext.commandBuffer_ = cmd;
+                frameContext.extent_ = Size2D{extent.width, extent.height};
+                for (std::size_t column = 0; column < 4; ++column)
+                {
+                    for (std::size_t row = 0; row < 4; ++row)
+                    {
+                        frameContext.shadowViewProj_.columns[column][row] =
+                            lightViewProj[column * 4 + row];
+                    }
+                }
+                frameContext.shadowCascade_ = cascade;
+                frameContext.shadowPass_ = true;
+                shadows.record(frameContext);
+            };
+            hdrTarget.shadows = &shadowPass;
+        }
     }
 
     return mapFrameStatus(impl_->frameRenderer->renderFrame(
         *impl_->swapchain, impl_->device->graphicsQueue(), clear,
-        [&record, &uiRecord, hdrActive](VkCommandBuffer cmd, VkExtent2D extent) {
+        [&record, &uiRecord, hdrActive, impl = impl_.get(), shadowCascadeCount,
+         shadowFrameSlot](VkCommandBuffer cmd, VkExtent2D extent) {
             VkViewport viewport{};
             viewport.x = 0.0f;
             viewport.y = static_cast<float>(extent.height);
@@ -535,6 +645,14 @@ Renderer::renderFrame(const ClearColor& clearColor, const RecordFn& record, cons
             FrameContext frameContext;
             frameContext.commandBuffer_ = cmd;
             frameContext.extent_ = Size2D{.width = extent.width, .height = extent.height};
+            if (shadowCascadeCount > 0 && impl->shadowMap)
+            {
+                frameContext.frameIndex_ = shadowFrameSlot;
+                frameContext.shadowImageView_ =
+                    reinterpret_cast<void*>(impl->shadowMap->arrayView(shadowFrameSlot));
+                frameContext.shadowMatrixAddress_ = impl->shadowMap->matrixAddress(shadowFrameSlot);
+                frameContext.shadowCascadeCount_ = shadowCascadeCount;
+            }
             record(frameContext);
             // Legacy path: UI shares the scene pass; with HDR it runs after
             // tonemapping in the resolve callback instead.

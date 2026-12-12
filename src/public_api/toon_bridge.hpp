@@ -23,6 +23,12 @@ struct RawToonContext
     RawMat4f modelView;
     RawVec3f lightDirectionView;
     RawVec2f resolution;
+    // Sun-shadow receiver inputs (ADR-0015). A null view binds the renderer's
+    // fallback depth texture and cascadeCount 0 disables the lookup.
+    VkImageView shadowView = VK_NULL_HANDLE;
+    std::uint64_t shadowMatrixAddress = 0;
+    std::uint32_t shadowCascadeCount = 0;
+    std::uint32_t frameIndex = 0;
 };
 
 struct RawToonParams
@@ -128,6 +134,11 @@ public:
 
     void renderMesh(VkCommandBuffer cmd, const RawToonContext& context,
                     const RawToonParams& params, const RawToonMesh& mesh);
+
+    // Depth-only caster draw for a sun-shadow pass.
+    void renderShadow(VkCommandBuffer cmd, const RawMat4f& lightViewProj,
+                      const RawMat4f& model, const RawToonParams& params,
+                      const RawToonMesh& mesh);
 
 private:
     RawToon() = default;

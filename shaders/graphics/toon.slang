@@ -76,9 +76,25 @@ struct PushConstants
     uint64_t lightAddress;
     uint lightCount;
     uint pad2;
+    uint64_t shadowMatrixAddress;
+    uint shadowCascadeCount;
+    uint pad3;
 };
 
 [[vk::push_constant]] PushConstants pc;
+
+// Sun shadow map (ADR-0015): depth array, one layer per cascade.
+[[vk::binding(0, 0)]] Texture2DArray<float> shadowMap;
+[[vk::binding(1, 0)]] SamplerState shadowSampler;
+
+// One cascade: light view-projection pre-composed into view space, plus the
+// camera split distances (x = near, y = far). 80 bytes, matching the CPU.
+struct CascadeMatrix
+{
+    float4x4 viewProj;
+    float4 split;
+};
+typedef vk::BufferPointer<CascadeMatrix> CascadeMatrixPtr;
 
 // One punctual light: view-space position + falloff radius, rgb + intensity.
 // Keep in sync with environment::ToonLight / LightData (32 bytes).
@@ -98,6 +114,56 @@ struct VSOutput
     float3 positionView : POSITION0;
     float2 uv : TEXCOORD0;
 };
+
+// 1 = fully lit, 0 = fully shadowed. Receives view-space position so the
+// cascade matrices can be pre-composed with the inverse camera view on the
+// CPU. 3x3 PCF keeps the edge soft at the map's texel scale.
+float sampleSunShadow(float3 positionView)
+{
+    if (pc.shadowCascadeCount == 0u)
+        return 1.0f;
+
+    const float viewDepth = -positionView.z;
+    uint cascade = pc.shadowCascadeCount - 1u;
+    for (uint i = 0u; i < pc.shadowCascadeCount; ++i)
+    {
+        CascadeMatrixPtr ptr = { pc.shadowMatrixAddress + uint64_t(i) * 80u };
+        if (viewDepth <= ptr.Get().split.y)
+        {
+            cascade = i;
+            break;
+        }
+    }
+
+    CascadeMatrixPtr selected = { pc.shadowMatrixAddress + uint64_t(cascade) * 80u };
+    const float4 clip = mul(selected.Get().viewProj, float4(positionView, 1.0f));
+    if (abs(clip.w) < 1e-6f)
+        return 1.0f;
+    const float3 ndc = clip.xyz / clip.w;
+    // Flipped-Y viewport when the map was rendered: V = 0.5 - NDC.y * 0.5.
+    const float2 uv = float2(ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f);
+    if (any(uv < 0.0f) || any(uv > 1.0f) || ndc.z < 0.0f || ndc.z > 1.0f)
+        return 1.0f; // outside this cascade: treat as lit
+
+    uint width, height, layers;
+    shadowMap.GetDimensions(width, height, layers);
+    const float2 texel = 1.0f / float2(width, height);
+    // Reverse-Z: larger stored depth is closer to the light. A receiver is
+    // lit when its own depth (plus a slope-agnostic bias) is at least the
+    // stored occluder depth.
+    const float receiver = ndc.z + 0.0015f;
+    float lit = 0.0f;
+    for (int y = -1; y <= 1; ++y)
+    {
+        for (int x = -1; x <= 1; ++x)
+        {
+            const float stored = shadowMap.SampleLevel(
+                shadowSampler, float3(uv + float2(x, y) * texel, float(cascade)), 0.0f);
+            lit += stored <= receiver ? 1.0f : 0.0f;
+        }
+    }
+    return lit / 9.0f;
+}
 
 float aastep(float threshold, float value)
 {
@@ -263,6 +329,11 @@ float4 fragmentMain(VSOutput input) : SV_Target
         ? lerp(draw.shadowColor.rgb, mid, banded * 2.0)
         : lerp(mid, draw.baseColor.rgb, (banded - 0.5) * 2.0);
     diffuse *= sampled.rgb;
+
+    // Sun shadow folded into the ramp as another band step: a shadowed
+    // surface keeps its cel shading but drops a fixed step of energy.
+    const float sunShadow = sampleSunShadow(input.positionView);
+    diffuse *= lerp(0.45f, 1.0f, sunShadow);
 
     // Cheap hemispheric ambient fill: shadow sides pick up a cool sky tint
     // instead of flat shadowColor, linking hard-surface objects to the same

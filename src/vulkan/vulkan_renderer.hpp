@@ -97,6 +97,24 @@ public:
         std::function<void(VkCommandBuffer cmd, VkExtent2D extent, VkImageView sceneColor, std::uint32_t frameIndex)> bloom;
         // Called inside the swapchain pass. Must set viewport/scissor.
         std::function<void(VkCommandBuffer cmd, VkExtent2D extent, VkImageView sceneColor, std::uint32_t frameIndex)> resolve;
+
+        // Optional sun-shadow pass recorded before the scene pass, once per
+        // cascade. frameImages is indexed by frame slot (one array image per
+        // frame); layerViews is indexed [frame * layerViewStride + cascade].
+        // lightViewProj holds cascadeCount 4x4 matrices (16 floats each),
+        // already composed into the receiver's space.
+        struct ShadowPass
+        {
+            std::uint32_t cascadeCount = 0;
+            VkExtent2D extent{};
+            const VkImage* frameImages = nullptr;
+            const VkImageView* layerViews = nullptr;
+            std::uint32_t layerViewStride = 0;
+            const float* lightViewProj = nullptr;
+            std::function<void(VkCommandBuffer cmd, VkExtent2D extent, std::uint32_t cascade,
+                               const float* lightViewProj)> record;
+        };
+        const ShadowPass* shadows = nullptr;
     };
 
     // Like renderClearedFrame, but records `record` into the swapchain image
@@ -108,6 +126,9 @@ public:
 
     [[nodiscard]] VkCommandBuffer currentCommandBuffer() const;
     [[nodiscard]] VkFence currentFence() const;
+    // Frame-in-flight slot of the frame currently being recorded. Valid
+    // during renderFrame; used to index per-frame resources (shadow maps).
+    [[nodiscard]] std::uint32_t currentFrameIndex() const noexcept { return currentFrame_; }
     void nextFrame();
     [[nodiscard]] std::uint32_t framesInFlight() const noexcept { return framesInFlight_; }
 

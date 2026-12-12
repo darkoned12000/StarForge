@@ -33,6 +33,7 @@ add_executable(starforge_tests
     test_camera_relative.cpp
     test_translation_invariance.cpp
     test_render_object.cpp
+    test_sun_shadow.cpp
     test_invariance_proof.cpp
     test_statistics.cpp
     test_benchmark_result.cpp
@@ -199,6 +200,7 @@ add_executable(starforge_gpu_tests
     test_bda_simple.cpp
     test_cube_render.cpp
     test_toon_render.cpp
+    test_shadow_render.cpp
     test_ecs_render.cpp
     test_gpu_cull_parity.cpp
     test_gpu_indirect_cull.cpp

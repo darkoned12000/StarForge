@@ -10,8 +10,9 @@ namespace starforge::vulkan
 std::expected<GraphicsPipeline, std::string>
 GraphicsPipeline::create(const GraphicsPipelineConfig& config)
 {
+    // A null fragment shader is legal for depth-only pipelines (shadow pass).
     if (config.device == VK_NULL_HANDLE || config.vertexShader == VK_NULL_HANDLE ||
-        config.fragmentShader == VK_NULL_HANDLE || config.pipelineLayout == VK_NULL_HANDLE)
+        config.pipelineLayout == VK_NULL_HANDLE)
     {
         return std::unexpected("Invalid graphics pipeline config");
     }
@@ -33,7 +34,9 @@ GraphicsPipeline::create(const GraphicsPipelineConfig& config)
     fragStage.pName = "main";
     fragStage.pSpecializationInfo = config.specializationInfo;
 
-    VkPipelineShaderStageCreateInfo stages[] = {vertStage, fragStage};
+    VkPipelineShaderStageCreateInfo stages[2] = {vertStage, fragStage};
+    const bool hasFragment = config.fragmentShader != VK_NULL_HANDLE;
+    const std::uint32_t stageCount = hasFragment ? 2u : 1u;
 
     // Dynamic rendering: no vertex input (BDA in shaders), no vertex binding.
     VkPipelineVertexInputStateCreateInfo vertexInput{};
@@ -137,7 +140,7 @@ GraphicsPipeline::create(const GraphicsPipelineConfig& config)
     VkGraphicsPipelineCreateInfo pipelineInfo{};
     pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
     pipelineInfo.pNext = &renderingInfo;
-    pipelineInfo.stageCount = 2;
+    pipelineInfo.stageCount = stageCount;
     pipelineInfo.pStages = stages;
     pipelineInfo.pVertexInputState = &vertexInput;
     pipelineInfo.pInputAssemblyState = &inputAssembly;

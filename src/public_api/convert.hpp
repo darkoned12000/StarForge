@@ -47,6 +47,19 @@ namespace bridge = public_api_bridge;
     return result;
 }
 
+[[nodiscard]] inline math::Mat4f fromRaw(const bridge::RawMat4f& value) noexcept
+{
+    math::Mat4f result(1.0f);
+    for (std::size_t column = 0; column < 4; ++column)
+    {
+        for (std::size_t row = 0; row < 4; ++row)
+        {
+            result.columns[column][row] = value.columns[column][row];
+        }
+    }
+    return result;
+}
+
 [[nodiscard]] inline bridge::RawWorldPosition toRaw(const WorldPosition& value) noexcept
 {
     return {value.cellX, value.cellY, value.cellZ, value.offsetX, value.offsetY, value.offsetZ};

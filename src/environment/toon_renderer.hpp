@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu_resources/image.hpp"
 #include "math/math.hpp"
 #include "vulkan/vulkan_pipeline.hpp"
 
@@ -163,6 +164,17 @@ public:
     ToonRenderer(ToonRenderer&& other) noexcept;
     ToonRenderer& operator=(ToonRenderer&& other) noexcept;
 
+    // Per-frame sun-shadow inputs for receiving draws (ADR-0015). The view
+    // and matrix address come from the Renderer through the frame context;
+    // an unset view binds the renderer's 1x1 fallback depth texture.
+    struct ShadowBinding
+    {
+        VkImageView view = VK_NULL_HANDLE;
+        std::uint64_t matrixAddress = 0;
+        std::uint32_t cascadeCount = 0;
+        std::uint32_t frameIndex = 0;
+    };
+
     // Resets per-frame draw bookkeeping. Call once per frame before issuing
     // toon draws when using a fixed frame-in-flight loop.
     void beginFrame() noexcept;
@@ -175,6 +187,14 @@ public:
     // active dynamic-rendering pass. The caller must have set viewport
     // and scissor for the target extent.
     void render(VkCommandBuffer cmd, const ToonRenderContext& context, const ToonParams& params);
+    void render(VkCommandBuffer cmd, const ToonRenderContext& context, const ToonParams& params,
+                const ShadowBinding& shadow);
+
+    // Records only the mesh depth from the light's point of view into an
+    // active depth-only pass (no colour attachment). `lightViewProj` is the
+    // cascade matrix in world space and `model` the object transform.
+    void renderShadow(VkCommandBuffer cmd, const math::Mat4f& lightViewProj,
+                      const math::Mat4f& model, const ToonParams& params, const ToonMesh& mesh);
 
     // Uploads a mesh into renderer-owned GPU memory. The renderer must
     // outlive every mesh it creates.
@@ -192,10 +212,18 @@ public:
     // back to the built-in cube.
     void renderMesh(VkCommandBuffer cmd, const ToonRenderContext& context,
                     const ToonParams& params, const ToonMesh& mesh);
+    void renderMesh(VkCommandBuffer cmd, const ToonRenderContext& context,
+                    const ToonParams& params, const ToonMesh& mesh,
+                    const ShadowBinding& shadow);
 
 private:
     ToonRenderer() = default;
     void destroy() noexcept;
+    // Reserves this draw's slot in the per-frame draw-data buffer, growing the
+    // buffer (and retiring the old one) on overflow. Returns the byte offset.
+    [[nodiscard]] std::optional<VkDeviceSize> reserveDrawSlot();
+    // Points a frame's shadow descriptor set at `view`.
+    void updateShadowSet(std::uint32_t setIndex, VkImageView view);
 
     static constexpr std::uint32_t kMaxLightsPerFrame = 64;
 
@@ -221,6 +249,19 @@ private:
     std::optional<vulkan::GraphicsPipeline> toonPipeline_;
     std::optional<vulkan::GraphicsPipeline> outlinePipeline_;
     std::optional<vulkan::GraphicsPipeline> emissivePipeline_; // additive glow
+    std::optional<vulkan::GraphicsPipeline> shadowPipeline_;   // depth-only
+
+    // Sun-shadow sampling: one descriptor set per frame in flight, updated
+    // when the bound shadow array view changes (never while in use).
+    VkDescriptorSetLayout shadowSetLayout_ = VK_NULL_HANDLE;
+    VkDescriptorPool shadowPool_ = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> shadowSets_;
+    std::vector<VkImageView> shadowSetViews_;
+    VkSampler shadowSampler_ = VK_NULL_HANDLE;
+    // 1x1 cleared depth texture bound when no shadow map is supplied, so the
+    // descriptor is always valid even for standalone renderer tests.
+    std::unique_ptr<gpu_resources::Image> fallbackShadowImage_;
+    VkImageView fallbackShadowView_ = VK_NULL_HANDLE; // 2D-array view over 1 layer
 };
 
 } // namespace starforge::environment

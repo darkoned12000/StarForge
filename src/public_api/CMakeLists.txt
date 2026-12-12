@@ -13,6 +13,7 @@ add_library(starforge_public_api STATIC
     hud.cpp
     hud_bridge.cpp
     renderer.cpp
+    shadow_bridge.cpp
     starfield.cpp
     starfield_bridge.cpp
     nebula.cpp

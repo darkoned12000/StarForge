@@ -2,9 +2,11 @@ add_library(starforge_spatial STATIC
     world_position.cpp
     camera_relative.cpp
     render_object.cpp
+    sun_shadow.cpp
     world_position.hpp
     camera_relative.hpp
     render_object.hpp
+    sun_shadow.hpp
 )
 
 target_compile_features(starforge_spatial PUBLIC cxx_std_23)

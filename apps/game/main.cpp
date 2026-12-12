@@ -2152,6 +2152,28 @@ int main()
                                                                    toonLightCount));
         }
 
+        // --- Sun shadows ---------------------------------------------------
+        // Depth-only caster pass per cascade, recorded before the scene pass.
+        // The player ship is the caster for now; every toon draw receives.
+        starforge::Renderer::SunShadowFrame shadowFrame;
+        shadowFrame.cameraView = view;
+        shadowFrame.sunDirection = starforge::math::normalize(
+            starforge::math::Vec3f{kSunWorld.x - ship.position.x,
+                                   kSunWorld.y - ship.position.y,
+                                   kSunWorld.z - ship.position.z});
+        shadowFrame.fovYRadians = cameraFov;
+        shadowFrame.aspect = aspect;
+        shadowFrame.record = [&](starforge::FrameContext& fc) {
+            if (!shipModel.loaded) return;
+            for (const auto& part : shipModel.parts)
+            {
+                const auto& mesh = part.lods[shipModel.activeLod];
+                toon->recordShadow(
+                    fc, makeToonParams(part.material, starforge::MaterialVariant::Default), mesh,
+                    model);
+            }
+        };
+
         auto frame = renderer->renderFrame(starContext.clearColor, [&](starforge::FrameContext& fc) {
             starfield->record(fc, starContext, sunBillboardParams);
             nebula->record(fc, nebContext, nebParams);
@@ -3317,7 +3339,7 @@ int main()
             }
             uiCanvas->record(fc);
 
-        });
+        }, shadowFrame);
         if (!frame)
         {
             logError(frame.error().c_str());

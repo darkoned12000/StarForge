@@ -177,6 +177,13 @@ public:
     void recordMesh(FrameContext& frameContext, const Context& context,
                     const Params& params, const ToonMesh& mesh);
 
+    // Records the mesh depth from one cascade's point of view into the active
+    // sun-shadow pass: call it from Renderer::SunShadowFrame::record, where
+    // FrameContext::shadowViewProj() is that cascade's matrix. `modelMatrix`
+    // is the object's camera-relative world transform.
+    void recordShadow(FrameContext& frameContext, const Params& params,
+                      const ToonMesh& mesh, const math::Mat4f& modelMatrix);
+
     // Standalone helper: clears, records the toon mesh, and presents.
     [[nodiscard]] std::expected<Renderer::FrameResult, std::string>
     render(Renderer& renderer, const Context& context, const Params& params);

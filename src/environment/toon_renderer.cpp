@@ -68,16 +68,117 @@ struct PushConstants
     std::uint64_t lightAddress = 0;
     std::uint32_t lightCount = 0;
     std::uint32_t pad2 = 0;
+    std::uint64_t shadowMatrixAddress = 0;
+    std::uint32_t shadowCascadeCount = 0;
+    std::uint32_t pad3 = 0;
 };
 
-static_assert(sizeof(PushConstants) == 112, "Toon push constants must be 112 bytes");
+static_assert(sizeof(PushConstants) == 128, "Toon push constants must be 128 bytes");
 static_assert(offsetof(PushConstants, drawDataAddress) == 64, "Toon draw data address offset must be 64");
 static_assert(offsetof(PushConstants, vertexAddress) == 72, "Toon vertex address offset must be 72");
 static_assert(offsetof(PushConstants, lightAddress) == 96, "Toon light address offset must be 96");
+static_assert(offsetof(PushConstants, shadowMatrixAddress) == 112,
+              "Toon shadow matrix address offset must be 112");
 
 constexpr std::size_t kDrawDataStride = 256;
 constexpr std::size_t kLightStride = sizeof(LightData);
 constexpr std::uint32_t kDefaultMaxDrawsPerFrame = 512;
+
+// Clears a freshly created depth image to 0 (reverse-Z far) and leaves it in
+// SHADER_READ_ONLY_OPTIMAL so it can back a descriptor immediately.
+[[nodiscard]] bool clearDepthImage(VkDevice device, VkQueue queue, std::uint32_t queueFamily,
+                                  VkImage image)
+{
+    if (device == VK_NULL_HANDLE || queue == VK_NULL_HANDLE || image == VK_NULL_HANDLE)
+    {
+        return false;
+    }
+    VkCommandPoolCreateInfo poolInfo{};
+    poolInfo.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    poolInfo.queueFamilyIndex = queueFamily;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    if (vkCreateCommandPool(device, &poolInfo, nullptr, &pool) != VK_SUCCESS)
+    {
+        return false;
+    }
+    VkCommandBufferAllocateInfo allocInfo{};
+    allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    allocInfo.commandPool = pool;
+    allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocInfo.commandBufferCount = 1;
+    VkCommandBuffer cmd = VK_NULL_HANDLE;
+    if (vkAllocateCommandBuffers(device, &allocInfo, &cmd) != VK_SUCCESS)
+    {
+        vkDestroyCommandPool(device, pool, nullptr);
+        return false;
+    }
+    VkFenceCreateInfo fenceInfo{};
+    fenceInfo.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    if (vkCreateFence(device, &fenceInfo, nullptr, &fence) != VK_SUCCESS)
+    {
+        vkDestroyCommandPool(device, pool, nullptr);
+        return false;
+    }
+
+    bool ok = false;
+    VkCommandBufferBeginInfo beginInfo{};
+    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(cmd, &beginInfo) == VK_SUCCESS)
+    {
+        VkImageMemoryBarrier2 toTransfer{};
+        toTransfer.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+        toTransfer.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        toTransfer.dstStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        toTransfer.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        toTransfer.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toTransfer.image = image;
+        toTransfer.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        toTransfer.subresourceRange.levelCount = 1;
+        toTransfer.subresourceRange.layerCount = 1;
+        VkDependencyInfo dep{};
+        dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+        dep.imageMemoryBarrierCount = 1;
+        dep.pImageMemoryBarriers = &toTransfer;
+        vkCmdPipelineBarrier2(cmd, &dep);
+
+        VkClearDepthStencilValue clear{0.0f, 0};
+        VkImageSubresourceRange range{};
+        range.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+        range.levelCount = 1;
+        range.layerCount = 1;
+        vkCmdClearDepthStencilImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                                   &clear, 1, &range);
+
+        VkImageMemoryBarrier2 toRead = toTransfer;
+        toRead.srcStageMask = VK_PIPELINE_STAGE_2_CLEAR_BIT;
+        toRead.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        toRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+        toRead.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        toRead.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        dep.pImageMemoryBarriers = &toRead;
+        vkCmdPipelineBarrier2(cmd, &dep);
+
+        if (vkEndCommandBuffer(cmd) == VK_SUCCESS)
+        {
+            VkCommandBufferSubmitInfo submitCmd{};
+            submitCmd.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+            submitCmd.commandBuffer = cmd;
+            VkSubmitInfo2 submit{};
+            submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+            submit.commandBufferInfoCount = 1;
+            submit.pCommandBufferInfos = &submitCmd;
+            ok = vkQueueSubmit2(queue, 1, &submit, fence) == VK_SUCCESS &&
+                 vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+        }
+    }
+    vkDestroyFence(device, fence, nullptr);
+    vkDestroyCommandPool(device, pool, nullptr);
+    return ok;
+}
 
 
 
@@ -197,6 +298,28 @@ std::expected<ToonRenderer, std::string> ToonRenderer::create(const CreateInfo& 
         return std::unexpected(fragModule.error());
     }
 
+    // Shadow sampling set: sampled depth array + nearest-clamp sampler.
+    VkDescriptorSetLayoutBinding shadowBindings[2]{};
+    shadowBindings[0].binding = 0;
+    shadowBindings[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    shadowBindings[0].descriptorCount = 1;
+    shadowBindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    shadowBindings[1].binding = 1;
+    shadowBindings[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    shadowBindings[1].descriptorCount = 1;
+    shadowBindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo shadowSetInfo{};
+    shadowSetInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    shadowSetInfo.bindingCount = 2;
+    shadowSetInfo.pBindings = shadowBindings;
+    if (vkCreateDescriptorSetLayout(info.device, &shadowSetInfo, nullptr,
+                                    &renderer.shadowSetLayout_) != VK_SUCCESS)
+    {
+        vkDestroyShaderModule(info.device, *vertModule, nullptr);
+        vkDestroyShaderModule(info.device, *fragModule, nullptr);
+        return std::unexpected("ToonRenderer: vkCreateDescriptorSetLayout failed");
+    }
+
     VkPushConstantRange pushRange{};
     pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     pushRange.offset = 0;
@@ -204,6 +327,8 @@ std::expected<ToonRenderer, std::string> ToonRenderer::create(const CreateInfo& 
 
     VkPipelineLayoutCreateInfo layoutInfo{};
     layoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    layoutInfo.setLayoutCount = 1;
+    layoutInfo.pSetLayouts = &renderer.shadowSetLayout_;
     layoutInfo.pushConstantRangeCount = 1;
     layoutInfo.pPushConstantRanges = &pushRange;
 
@@ -213,6 +338,8 @@ std::expected<ToonRenderer, std::string> ToonRenderer::create(const CreateInfo& 
     {
         vkDestroyShaderModule(info.device, *vertModule, nullptr);
         vkDestroyShaderModule(info.device, *fragModule, nullptr);
+        vkDestroyDescriptorSetLayout(info.device, renderer.shadowSetLayout_, nullptr);
+        renderer.shadowSetLayout_ = VK_NULL_HANDLE;
         return std::unexpected(vulkan::describeFailure("vkCreatePipelineLayout", result));
     }
     renderer.pipelineLayout_ = layout;
@@ -287,9 +414,114 @@ std::expected<ToonRenderer, std::string> ToonRenderer::create(const CreateInfo& 
     renderer.outlinePipeline_ = std::move(*outline);
     renderer.emissivePipeline_ = std::move(*emissive);
 
+    // Depth-only caster pipeline: vertex stage only, no colour attachment.
+    if (info.depthFormat != VK_FORMAT_UNDEFINED)
+    {
+        auto shadow = vulkan::GraphicsPipeline::create({
+            .device = info.device,
+            .colorFormat = VK_FORMAT_UNDEFINED,
+            .depthFormat = info.depthFormat,
+            .vertexShader = *vertModule,
+            .fragmentShader = VK_NULL_HANDLE,
+            .pipelineLayout = renderer.pipelineLayout_,
+            .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+            .depthTest = true,
+            .depthWrite = true,
+            .depthCompare = VK_COMPARE_OP_GREATER,
+            .backfaceCulling = false,
+            .specializationInfo = nullptr, // no fragment stage to specialize
+            .viewportWidth = 1.0f,
+            .viewportHeight = 1.0f,
+        });
+        if (!shadow) return fail(shadow.error());
+        renderer.shadowPipeline_ = std::move(*shadow);
+    }
+
     // Shader modules are consumed by pipeline creation.
     vkDestroyShaderModule(info.device, *vertModule, nullptr);
     vkDestroyShaderModule(info.device, *fragModule, nullptr);
+
+    // Shadow sampler: nearest, clamp to edge (PCF is done in the shader).
+    VkSamplerCreateInfo samplerInfo{};
+    samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    samplerInfo.magFilter = VK_FILTER_NEAREST;
+    samplerInfo.minFilter = VK_FILTER_NEAREST;
+    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    samplerInfo.maxLod = 0.0f;
+    if (vkCreateSampler(info.device, &samplerInfo, nullptr, &renderer.shadowSampler_) != VK_SUCCESS)
+    {
+        return std::unexpected("ToonRenderer: vkCreateSampler failed");
+    }
+
+    // One descriptor set per frame in flight.
+    VkDescriptorPoolSize poolSizes[2] = {
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, info.framesInFlight},
+        {VK_DESCRIPTOR_TYPE_SAMPLER, info.framesInFlight}};
+    VkDescriptorPoolCreateInfo poolInfo{};
+    poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    poolInfo.maxSets = info.framesInFlight;
+    poolInfo.poolSizeCount = 2;
+    poolInfo.pPoolSizes = poolSizes;
+    if (vkCreateDescriptorPool(info.device, &poolInfo, nullptr, &renderer.shadowPool_) != VK_SUCCESS)
+    {
+        return std::unexpected("ToonRenderer: vkCreateDescriptorPool failed");
+    }
+
+    renderer.shadowSets_.resize(info.framesInFlight);
+    renderer.shadowSetViews_.assign(info.framesInFlight, VK_NULL_HANDLE);
+    const std::vector<VkDescriptorSetLayout> setLayouts(info.framesInFlight,
+                                                        renderer.shadowSetLayout_);
+    VkDescriptorSetAllocateInfo setAlloc{};
+    setAlloc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    setAlloc.descriptorPool = renderer.shadowPool_;
+    setAlloc.descriptorSetCount = info.framesInFlight;
+    setAlloc.pSetLayouts = setLayouts.data();
+    if (vkAllocateDescriptorSets(info.device, &setAlloc, renderer.shadowSets_.data()) != VK_SUCCESS)
+    {
+        return std::unexpected("ToonRenderer: vkAllocateDescriptorSets failed");
+    }
+
+    // 1x1 fallback depth texture so the descriptor is complete even when no
+    // shadow map is supplied (standalone renderer tests).
+    auto fallback = gpu_resources::Image::create(*renderer.allocator_, {
+        .width = 1, .height = 1, .format = VK_FORMAT_D32_SFLOAT,
+        .usage = gpu_resources::ImageUsageFlags::DepthAttachment |
+                 gpu_resources::ImageUsageFlags::Sampled,
+        .name = "starforge.Toon.ShadowFallback",
+    });
+    if (!fallback) return std::unexpected(fallback.error());
+    renderer.fallbackShadowImage_ = std::make_unique<gpu_resources::Image>(std::move(*fallback));
+    // The shader samples a Texture2DArray, so even the 1-layer fallback needs
+    // a 2D-array view (a plain 2D view fails view-type compatibility).
+    VkImageViewCreateInfo fallbackViewInfo{};
+    fallbackViewInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    fallbackViewInfo.image = renderer.fallbackShadowImage_->handle();
+    fallbackViewInfo.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+    fallbackViewInfo.format = VK_FORMAT_D32_SFLOAT;
+    fallbackViewInfo.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+    fallbackViewInfo.subresourceRange.levelCount = 1;
+    fallbackViewInfo.subresourceRange.layerCount = 1;
+    if (vkCreateImageView(info.device, &fallbackViewInfo, nullptr,
+                          &renderer.fallbackShadowView_) != VK_SUCCESS)
+    {
+        return std::unexpected("ToonRenderer: vkCreateImageView (fallback shadow) failed");
+    }
+
+    VkQueue queue = VK_NULL_HANDLE;
+    vkGetDeviceQueue(info.device, info.queueFamily, 0, &queue);
+    if (!clearDepthImage(info.device, queue, info.queueFamily,
+                         renderer.fallbackShadowImage_->handle()))
+    {
+        return std::unexpected("ToonRenderer: failed to initialize the fallback shadow texture");
+    }
+
+    for (std::uint32_t i = 0; i < info.framesInFlight; ++i)
+    {
+        renderer.updateShadowSet(i, renderer.fallbackShadowView_);
+    }
     return renderer;
 }
 
@@ -315,7 +547,15 @@ ToonRenderer::ToonRenderer(ToonRenderer&& other) noexcept
       mappedDrawData_(std::exchange(other.mappedDrawData_, nullptr)),
       toonPipeline_(std::exchange(other.toonPipeline_, std::nullopt)),
       outlinePipeline_(std::exchange(other.outlinePipeline_, std::nullopt)),
-      emissivePipeline_(std::exchange(other.emissivePipeline_, std::nullopt))
+      emissivePipeline_(std::exchange(other.emissivePipeline_, std::nullopt)),
+      shadowPipeline_(std::exchange(other.shadowPipeline_, std::nullopt)),
+      shadowSetLayout_(std::exchange(other.shadowSetLayout_, VK_NULL_HANDLE)),
+      shadowPool_(std::exchange(other.shadowPool_, VK_NULL_HANDLE)),
+      shadowSets_(std::move(other.shadowSets_)),
+      shadowSetViews_(std::move(other.shadowSetViews_)),
+      shadowSampler_(std::exchange(other.shadowSampler_, VK_NULL_HANDLE)),
+      fallbackShadowImage_(std::move(other.fallbackShadowImage_)),
+      fallbackShadowView_(std::exchange(other.fallbackShadowView_, VK_NULL_HANDLE))
 {
 }
 
@@ -341,6 +581,14 @@ ToonRenderer& ToonRenderer::operator=(ToonRenderer&& other) noexcept
         toonPipeline_ = std::exchange(other.toonPipeline_, std::nullopt);
         outlinePipeline_ = std::exchange(other.outlinePipeline_, std::nullopt);
         emissivePipeline_ = std::exchange(other.emissivePipeline_, std::nullopt);
+        shadowPipeline_ = std::exchange(other.shadowPipeline_, std::nullopt);
+        shadowSetLayout_ = std::exchange(other.shadowSetLayout_, VK_NULL_HANDLE);
+        shadowPool_ = std::exchange(other.shadowPool_, VK_NULL_HANDLE);
+        shadowSets_ = std::move(other.shadowSets_);
+        shadowSetViews_ = std::move(other.shadowSetViews_);
+        shadowSampler_ = std::exchange(other.shadowSampler_, VK_NULL_HANDLE);
+        fallbackShadowImage_ = std::move(other.fallbackShadowImage_);
+        fallbackShadowView_ = std::exchange(other.fallbackShadowView_, VK_NULL_HANDLE);
     }
     return *this;
 }
@@ -349,12 +597,39 @@ void ToonRenderer::destroy() noexcept
 {
     emissivePipeline_.reset();
     outlinePipeline_.reset();
+    shadowPipeline_.reset();
     toonPipeline_.reset();
     if (device_ != VK_NULL_HANDLE && pipelineLayout_ != VK_NULL_HANDLE)
     {
         vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
     }
     pipelineLayout_ = VK_NULL_HANDLE;
+    if (device_ != VK_NULL_HANDLE)
+    {
+        if (shadowPool_ != VK_NULL_HANDLE)
+        {
+            vkDestroyDescriptorPool(device_, shadowPool_, nullptr);
+        }
+        if (shadowSetLayout_ != VK_NULL_HANDLE)
+        {
+            vkDestroyDescriptorSetLayout(device_, shadowSetLayout_, nullptr);
+        }
+        if (shadowSampler_ != VK_NULL_HANDLE)
+        {
+            vkDestroySampler(device_, shadowSampler_, nullptr);
+        }
+    }
+    shadowPool_ = VK_NULL_HANDLE;
+    shadowSetLayout_ = VK_NULL_HANDLE;
+    shadowSampler_ = VK_NULL_HANDLE;
+    shadowSets_.clear();
+    shadowSetViews_.clear();
+    if (fallbackShadowView_ != VK_NULL_HANDLE && device_ != VK_NULL_HANDLE)
+    {
+        vkDestroyImageView(device_, fallbackShadowView_, nullptr);
+    }
+    fallbackShadowView_ = VK_NULL_HANDLE;
+    fallbackShadowImage_.reset();
     drawDataBuffer_.reset();
     lightBuffer_.reset();
     retiredDrawDataBuffers_.clear();
@@ -568,8 +843,84 @@ void ToonRenderer::setLights(std::span<const ToonLight> lights)
     lightCount_ = count;
 }
 
+std::optional<VkDeviceSize> ToonRenderer::reserveDrawSlot()
+{
+    if (drawsInFrame_ >= maxDrawsPerFrame_)
+    {
+        // Rare overflow: grow per-frame draw capacity. Wait for idle before
+        // replacing the buffer because previous frames may still read it.
+        if (device_ != VK_NULL_HANDLE)
+        {
+            vkDeviceWaitIdle(device_);
+        }
+        const std::uint32_t newMax = std::max(maxDrawsPerFrame_ * 2u, drawsInFrame_ + 1u);
+        auto newBuffer = gpu_resources::Buffer::create(*allocator_, {
+            .size = static_cast<VkDeviceSize>(kDrawDataStride * newMax * std::max(1u, framesInFlight_)),
+            .usage = gpu_resources::BufferUsage::Storage,
+            .memory = gpu_resources::MemoryPlacement::CpuToGpu,
+            .name = "starforge.Toon.DrawData",
+        });
+        if (!newBuffer) return std::nullopt; // OOM: drawing must not continue with stale state
+        auto mapped = newBuffer->map();
+        if (!mapped) return std::nullopt;
+
+        // The draws already recorded into THIS frame's command buffer point
+        // into the old buffer. Destroying it here would fault the GPU, so
+        // retire it and let beginFrame() free it once the device is idle.
+        if (drawDataBuffer_)
+            retiredDrawDataBuffers_.push_back(std::move(drawDataBuffer_));
+        drawDataBuffer_ = std::make_unique<gpu_resources::Buffer>(std::move(*newBuffer));
+        mappedDrawData_ = *mapped;
+        maxDrawsPerFrame_ = newMax;
+        // The slot cursor stays monotonic on purpose: resetting it would
+        // make this frame reuse slots the previous frame may still read.
+        drawsInFrame_ = 0;
+    }
+
+    // Monotonic slot cursor over framesInFlight * maxDrawsPerFrame_ slots.
+    // CONTRACT: callers MUST call beginFrame() once per frame. Without it
+    // drawsInFrame_ never resets, so overflow would repeatedly stall and
+    // grow the buffer until OOM.
+    const std::uint32_t totalSlots = std::max(1u, framesInFlight_) * std::max(1u, maxDrawsPerFrame_);
+    const std::uint32_t slot = currentDrawSlot_ % totalSlots;
+    ++currentDrawSlot_;
+    ++drawsInFrame_;
+    return static_cast<VkDeviceSize>(slot) * kDrawDataStride;
+}
+
+void ToonRenderer::updateShadowSet(std::uint32_t setIndex, VkImageView view)
+{
+    if (setIndex >= shadowSets_.size() || view == VK_NULL_HANDLE ||
+        shadowSampler_ == VK_NULL_HANDLE)
+    {
+        return;
+    }
+    VkDescriptorImageInfo imageInfo{};
+    imageInfo.imageView = view;
+    imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorImageInfo samplerInfo{};
+    samplerInfo.sampler = shadowSampler_;
+
+    VkWriteDescriptorSet writes[2]{};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstSet = shadowSets_[setIndex];
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    writes[0].pImageInfo = &imageInfo;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstSet = shadowSets_[setIndex];
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+    writes[1].pImageInfo = &samplerInfo;
+    vkUpdateDescriptorSets(device_, 2, writes, 0, nullptr);
+    shadowSetViews_[setIndex] = view;
+}
+
 void ToonRenderer::renderMesh(VkCommandBuffer cmd, const ToonRenderContext& context,
-                              const ToonParams& params, const ToonMesh& mesh)
+                              const ToonParams& params, const ToonMesh& mesh,
+                              const ShadowBinding& shadow)
 {
     if (!toonPipeline_.has_value() || !outlinePipeline_.has_value() ||
         !emissivePipeline_.has_value() || !drawDataBuffer_)
@@ -599,47 +950,12 @@ void ToonRenderer::renderMesh(VkCommandBuffer cmd, const ToonRenderContext& cont
     drawData.params = math::Vec4f{std::max(params.bandCount, 2.0f), params.rimStrength,
                                    params.outlineWidth, static_cast<float>(params.capabilities)};
 
-    if (drawsInFrame_ >= maxDrawsPerFrame_)
+    const auto slotOffsetResult = reserveDrawSlot();
+    if (!slotOffsetResult.has_value())
     {
-        // Rare overflow: grow per-frame draw capacity. Wait for idle before
-        // replacing the buffer because previous frames may still read it.
-        if (device_ != VK_NULL_HANDLE)
-        {
-            vkDeviceWaitIdle(device_);
-        }
-        const std::uint32_t newMax = std::max(maxDrawsPerFrame_ * 2u, drawsInFrame_ + 1u);
-        auto newBuffer = gpu_resources::Buffer::create(*allocator_, {
-            .size = static_cast<VkDeviceSize>(kDrawDataStride * newMax * std::max(1u, framesInFlight_)),
-            .usage = gpu_resources::BufferUsage::Storage,
-            .memory = gpu_resources::MemoryPlacement::CpuToGpu,
-            .name = "starforge.Toon.DrawData",
-        });
-        if (!newBuffer) return; // OOM: drawing must not continue with stale state
-        auto mapped = newBuffer->map();
-        if (!mapped) return;
-
-        // The draws already recorded into THIS frame's command buffer point
-        // into the old buffer. Destroying it here would fault the GPU, so
-        // retire it and let beginFrame() free it once the device is idle.
-        if (drawDataBuffer_)
-            retiredDrawDataBuffers_.push_back(std::move(drawDataBuffer_));
-        drawDataBuffer_ = std::make_unique<gpu_resources::Buffer>(std::move(*newBuffer));
-        mappedDrawData_ = *mapped;
-        maxDrawsPerFrame_ = newMax;
-        // The slot cursor stays monotonic on purpose: resetting it would
-        // make this frame reuse slots the previous frame may still read.
-        drawsInFrame_ = 0;
+        return;
     }
-
-    // Monotonic slot cursor over framesInFlight * maxDrawsPerFrame_ slots.
-    // CONTRACT: callers MUST call beginFrame() once per frame. Without it
-    // drawsInFrame_ never resets, so overflow would repeatedly stall and
-    // grow the buffer until OOM.
-    const std::uint32_t totalSlots = std::max(1u, framesInFlight_) * std::max(1u, maxDrawsPerFrame_);
-    const std::uint32_t slot = currentDrawSlot_ % totalSlots;
-    ++currentDrawSlot_;
-    ++drawsInFrame_;
-    const VkDeviceSize slotOffset = static_cast<VkDeviceSize>(slot) * kDrawDataStride;
+    const VkDeviceSize slotOffset = *slotOffsetResult;
     if (mappedDrawData_ != nullptr)
     {
         auto* destination = static_cast<char*>(mappedDrawData_) + slotOffset;
@@ -666,6 +982,24 @@ void ToonRenderer::renderMesh(VkCommandBuffer cmd, const ToonRenderContext& cont
         push.lightCount = lightCount_;
     }
 
+    // Bind this frame's shadow descriptor set (fallback depth when the
+    // caller supplied none) and publish the cascade matrices.
+    if (!shadowSets_.empty())
+    {
+        const std::uint32_t setIndex =
+            shadow.frameIndex % static_cast<std::uint32_t>(shadowSets_.size());
+        const VkImageView shadowView =
+            shadow.view != VK_NULL_HANDLE ? shadow.view : fallbackShadowView_;
+        if (shadowSetViews_[setIndex] != shadowView)
+        {
+            updateShadowSet(setIndex, shadowView);
+        }
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout_, 0, 1,
+                                &shadowSets_[setIndex], 0, nullptr);
+        push.shadowMatrixAddress = shadow.matrixAddress;
+        push.shadowCascadeCount = shadow.cascadeCount;
+    }
+
     const std::uint32_t vertexCount = push.vertexCount > 0 ? push.vertexCount : 36u;
     const bool emissive = (params.capabilities & 1u) != 0;
 
@@ -684,9 +1018,66 @@ void ToonRenderer::renderMesh(VkCommandBuffer cmd, const ToonRenderContext& cont
     }
 }
 
+void ToonRenderer::renderMesh(VkCommandBuffer cmd, const ToonRenderContext& context,
+                              const ToonParams& params, const ToonMesh& mesh)
+{
+    renderMesh(cmd, context, params, mesh, ShadowBinding{});
+}
+
 void ToonRenderer::render(VkCommandBuffer cmd, const ToonRenderContext& context, const ToonParams& params)
 {
-    renderMesh(cmd, context, params, ToonMesh{});
+    render(cmd, context, params, ShadowBinding{});
+}
+
+void ToonRenderer::render(VkCommandBuffer cmd, const ToonRenderContext& context,
+                          const ToonParams& params, const ShadowBinding& shadow)
+{
+    renderMesh(cmd, context, params, ToonMesh{}, shadow);
+}
+
+void ToonRenderer::renderShadow(VkCommandBuffer cmd, const math::Mat4f& lightViewProj,
+                               const math::Mat4f& model, const ToonParams& params,
+                               const ToonMesh& mesh)
+{
+    if (!shadowPipeline_.has_value() || !drawDataBuffer_)
+    {
+        return;
+    }
+
+    DrawData drawData;
+    drawData.modelView = model;
+    drawData.baseColor = params.baseColor;
+    drawData.shadowColor = params.shadowColor;
+    drawData.midColor = params.midColor;
+    drawData.params = math::Vec4f{std::max(params.bandCount, 2.0f), params.rimStrength,
+                                  params.outlineWidth, static_cast<float>(params.capabilities)};
+
+    const auto slotOffsetResult = reserveDrawSlot();
+    if (!slotOffsetResult.has_value())
+    {
+        return;
+    }
+    const VkDeviceSize slotOffset = *slotOffsetResult;
+    if (mappedDrawData_ != nullptr)
+    {
+        auto* destination = static_cast<char*>(mappedDrawData_) + slotOffset;
+        std::memcpy(destination, &drawData, sizeof(DrawData));
+        (void)drawDataBuffer_->flush(slotOffset, sizeof(DrawData));
+    }
+
+    PushConstants push;
+    push.mvp = lightViewProj * model;
+    push.drawDataAddress = drawDataBuffer_->deviceAddress(device_) + slotOffset;
+    push.vertexAddress = mesh.deviceAddress();
+    push.vertexCount = mesh.vertexCount();
+    const std::uint32_t vertexCount = push.vertexCount > 0 ? push.vertexCount : 36u;
+
+    // The pipeline-layout range covers vertex+fragment; even a vertex-only
+    // pipeline must pass every stage in that range (VUID-01796).
+    vkCmdPushConstants(cmd, pipelineLayout_,
+                       VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(push),
+                       &push);
+    shadowPipeline_->bindAndDraw(cmd, vertexCount, 0, 1);
 }
 
 } // namespace starforge::environment

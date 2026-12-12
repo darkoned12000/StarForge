@@ -33,6 +33,9 @@ numbered ADR before dependent implementation begins.
 All formerly open decisions have been recorded; see ADR-0014 for the Tracy
 adoption decision (resolved during M5.5).
 
+- [0015](0015-sun-shadows.md) Sun shadow maps (CSM) - proposed 2026-12-12;
+  cascade fitting implemented first, pass/API integration follows.
+
 ## Related notes
 
 - [001-world-scale-requirements.md](001-world-scale-requirements.md) — World scale requirements and acceptance criteria for M2 (agreed).

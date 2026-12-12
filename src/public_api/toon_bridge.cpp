@@ -131,11 +131,25 @@ void RawToon::setLights(const RawToonLight* lights, std::uint32_t count)
     impl_->renderer.setLights(converted);
 }
 
+namespace
+{
+[[nodiscard]] environment::ToonRenderer::ShadowBinding toShadowBinding(const RawToonContext& value) noexcept
+{
+    environment::ToonRenderer::ShadowBinding shadow;
+    shadow.view = value.shadowView;
+    shadow.matrixAddress = value.shadowMatrixAddress;
+    shadow.cascadeCount = value.shadowCascadeCount;
+    shadow.frameIndex = value.frameIndex;
+    return shadow;
+}
+} // namespace
+
 void RawToon::render(VkCommandBuffer cmd, const RawToonContext& context, const RawToonParams& params)
 {
     if (impl_)
     {
-        impl_->renderer.render(cmd, toInternalContext(context), toInternalParams(params));
+        impl_->renderer.render(cmd, toInternalContext(context), toInternalParams(params),
+                               toShadowBinding(context));
     }
 }
 
@@ -209,7 +223,18 @@ void RawToon::renderMesh(VkCommandBuffer cmd, const RawToonContext& context,
     if (impl_ && mesh.impl_)
     {
         impl_->renderer.renderMesh(cmd, toInternalContext(context), toInternalParams(params),
-                                   mesh.impl_->mesh);
+                                   mesh.impl_->mesh, toShadowBinding(context));
+    }
+}
+
+void RawToon::renderShadow(VkCommandBuffer cmd, const RawMat4f& lightViewProj,
+                           const RawMat4f& model, const RawToonParams& params,
+                           const RawToonMesh& mesh)
+{
+    if (impl_ && mesh.impl_)
+    {
+        impl_->renderer.renderShadow(cmd, toInternalMat4(lightViewProj), toInternalMat4(model),
+                                     toInternalParams(params), mesh.impl_->mesh);
     }
 }
 

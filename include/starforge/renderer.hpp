@@ -1,6 +1,7 @@
 #pragma once
 
 #include "starforge/application.hpp"
+#include "starforge/math.hpp"
 
 #include <cstdint>
 #include <expected>
@@ -29,6 +30,12 @@ class FrameContext
 public:
     [[nodiscard]] Size2D extent() const noexcept;
 
+    // Valid only inside a sun-shadow record callback: the cascade's light
+    // view-projection (camera-relative world space, reverse-Z) and its index.
+    [[nodiscard]] math::Mat4f shadowViewProj() const noexcept { return shadowViewProj_; }
+    [[nodiscard]] std::uint32_t shadowCascade() const noexcept { return shadowCascade_; }
+    [[nodiscard]] bool isShadowPass() const noexcept { return shadowPass_; }
+
 private:
     FrameContext() = default;
 
@@ -37,6 +44,14 @@ private:
 
     void* commandBuffer_ = nullptr;
     Size2D extent_{};
+    math::Mat4f shadowViewProj_{1.0f};
+    std::uint32_t shadowCascade_ = 0;
+    bool shadowPass_ = false;
+    // Per-frame resources the scene pass needs for shadow receiving.
+    std::uint32_t frameIndex_ = 0;
+    void* shadowImageView_ = nullptr;
+    std::uint64_t shadowMatrixAddress_ = 0;
+    std::uint32_t shadowCascadeCount_ = 0;
 };
 class Renderer
 {
@@ -77,11 +92,33 @@ public:
     // and presents. The backend sets viewport/scissor before invoking the
     // callback. Domain facades record through this callback.
     using RecordFn = std::function<void(FrameContext& frameContext)>;
+
+    // One frame of cascaded sun shadows (ADR-0015). `record` draws the
+    // casters once per cascade; the FrameContext it receives exposes that
+    // cascade's light view-projection through shadowViewProj(). All vectors
+    // are camera-relative world space. Shadows require the HDR path.
+    struct SunShadowFrame
+    {
+        math::Mat4f cameraView{1.0f};
+        math::Vec3f sunDirection{0.0f, 1.0f, 0.0f}; // toward the sun
+        float fovYRadians = 1.0f;
+        float aspect = 1.0f;
+        std::uint32_t cascadeCount = 3;
+        float shadowDistance = 600.0f;
+        RecordFn record;
+    };
+
     // `uiRecord`, when provided, runs in a second pass after tonemapping so
     // UI stays in the swapchain's 8-bit format. It is ignored on the legacy
     // direct path, where UI must be part of `record` instead.
     [[nodiscard]] std::expected<FrameResult, std::string>
     renderFrame(const ClearColor& clearColor, const RecordFn& record, const RecordFn& uiRecord = {});
+
+    // `shadows` runs a depth-only pass per cascade before the scene pass;
+    // with an empty record callback the frame is unchanged.
+    [[nodiscard]] std::expected<FrameResult, std::string>
+    renderFrame(const ClearColor& clearColor, const RecordFn& record, const RecordFn& uiRecord,
+                const SunShadowFrame& shadows);
 
     // Blocks until all submitted GPU work has completed. Call before
     // destroying or reassigning a renderer that has presented frames.

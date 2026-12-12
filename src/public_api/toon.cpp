@@ -41,6 +41,23 @@ using public_api_convert::toRaw;
     return public_api_detail::resolveShaderDirectory(requested, "toon.vert.spv");
 }
 
+[[nodiscard]] bridge::RawToonParams toRawParams(const Toon::Params& params) noexcept
+{
+    bridge::RawToonParams rawParams;
+    rawParams.baseColor = toRaw(params.baseColor);
+    rawParams.shadowColor = toRaw(params.shadowColor);
+    rawParams.midColor = toRaw(params.midColor);
+    rawParams.bandCount = params.bandCount;
+    rawParams.rimStrength = params.rimStrength;
+    rawParams.outlineWidth = params.outlineWidth;
+    rawParams.capabilities = params.capabilities;
+    rawParams.emissiveColor = toRaw(params.emissiveColor);
+    rawParams.fresnelColor = toRaw(params.fresnelColor);
+    rawParams.materialParams = toRaw(params.materialParams);
+    rawParams.highlightColor = toRaw(params.highlightColor);
+    return rawParams;
+}
+
 } // namespace
 
 struct Toon::Impl
@@ -136,21 +153,13 @@ void Toon::record(FrameContext& frameContext, const Context& context, const Para
                                                      static_cast<float>(extent.height)}
                                        : context.resolution;
     rawContext.resolution = toRaw(resolution);
+    rawContext.shadowView = RendererInternalAccess::shadowImageView(frameContext);
+    rawContext.shadowMatrixAddress = RendererInternalAccess::shadowMatrixAddress(frameContext);
+    rawContext.shadowCascadeCount = RendererInternalAccess::shadowCascadeCount(frameContext);
+    rawContext.frameIndex = RendererInternalAccess::frameIndex(frameContext);
 
-    bridge::RawToonParams rawParams;
-    rawParams.baseColor = toRaw(params.baseColor);
-    rawParams.shadowColor = toRaw(params.shadowColor);
-    rawParams.midColor = toRaw(params.midColor);
-    rawParams.bandCount = params.bandCount;
-    rawParams.rimStrength = params.rimStrength;
-    rawParams.outlineWidth = params.outlineWidth;
-    rawParams.capabilities = params.capabilities;
-    rawParams.emissiveColor = toRaw(params.emissiveColor);
-    rawParams.fresnelColor = toRaw(params.fresnelColor);
-    rawParams.materialParams = toRaw(params.materialParams);
-    rawParams.highlightColor = toRaw(params.highlightColor);
-
-    impl_->backend->render(RendererInternalAccess::commandBuffer(frameContext), rawContext, rawParams);
+    impl_->backend->render(RendererInternalAccess::commandBuffer(frameContext), rawContext,
+                           toRawParams(params));
 }
 
 struct Toon::ToonMesh::Impl
@@ -294,22 +303,25 @@ void Toon::recordMesh(FrameContext& frameContext, const Context& context,
                                                      static_cast<float>(extent.height)}
                                        : context.resolution;
     rawContext.resolution = toRaw(resolution);
-
-    bridge::RawToonParams rawParams;
-    rawParams.baseColor = toRaw(params.baseColor);
-    rawParams.shadowColor = toRaw(params.shadowColor);
-    rawParams.midColor = toRaw(params.midColor);
-    rawParams.bandCount = params.bandCount;
-    rawParams.rimStrength = params.rimStrength;
-    rawParams.outlineWidth = params.outlineWidth;
-    rawParams.capabilities = params.capabilities;
-    rawParams.emissiveColor = toRaw(params.emissiveColor);
-    rawParams.fresnelColor = toRaw(params.fresnelColor);
-    rawParams.materialParams = toRaw(params.materialParams);
-    rawParams.highlightColor = toRaw(params.highlightColor);
+    rawContext.shadowView = RendererInternalAccess::shadowImageView(frameContext);
+    rawContext.shadowMatrixAddress = RendererInternalAccess::shadowMatrixAddress(frameContext);
+    rawContext.shadowCascadeCount = RendererInternalAccess::shadowCascadeCount(frameContext);
+    rawContext.frameIndex = RendererInternalAccess::frameIndex(frameContext);
 
     impl_->backend->renderMesh(RendererInternalAccess::commandBuffer(frameContext),
-                               rawContext, rawParams, *mesh.impl_->backend);
+                               rawContext, toRawParams(params), *mesh.impl_->backend);
+}
+
+void Toon::recordShadow(FrameContext& frameContext, const Params& params,
+                        const ToonMesh& mesh, const math::Mat4f& modelMatrix)
+{
+    if (!impl_ || !impl_->backend || !mesh.impl_ || !mesh.impl_->backend)
+    {
+        return;
+    }
+    impl_->backend->renderShadow(RendererInternalAccess::commandBuffer(frameContext),
+                                 toRaw(frameContext.shadowViewProj()), toRaw(modelMatrix),
+                                 toRawParams(params), *mesh.impl_->backend);
 }
 
 std::expected<Renderer::FrameResult, std::string> Toon::render(Renderer& renderer, const Context& context, const Params& params)

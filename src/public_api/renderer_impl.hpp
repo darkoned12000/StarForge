@@ -5,6 +5,7 @@
 #include "environment/internal/texture_effect.hpp"
 #include "gpu_resources/allocator.hpp"
 #include "gpu_resources/image.hpp"
+#include "vulkan/shadow_map.hpp"
 #include "vulkan/vulkan_context.hpp"
 #include "vulkan/vulkan_device.hpp"
 #include "vulkan/vulkan_renderer.hpp"
@@ -62,6 +63,9 @@ struct Renderer::Impl
     std::unique_ptr<environment::internal::TextureEffect> blurPass;
     std::unique_ptr<environment::internal::TextureEffect> tonemap;
 
+    // Sun shadow maps (ADR-0015), one array per frame in flight.
+    std::unique_ptr<vulkan::ShadowMap> shadowMap;
+
     void waitIdle() const noexcept
     {
         if (device)
@@ -72,6 +76,7 @@ struct Renderer::Impl
 
     void destroyHdrResources() noexcept
     {
+        shadowMap.reset();
         tonemap.reset();
         blurPass.reset();
         brightPass.reset();
@@ -159,6 +164,23 @@ struct RendererInternalAccess
     [[nodiscard]] static VkCommandBuffer commandBuffer(FrameContext& frameContext) noexcept
     {
         return static_cast<VkCommandBuffer>(frameContext.commandBuffer_);
+    }
+    // Per-frame shadow resources handed to receiving facades (Toon, rocks).
+    [[nodiscard]] static VkImageView shadowImageView(FrameContext& frameContext) noexcept
+    {
+        return reinterpret_cast<VkImageView>(frameContext.shadowImageView_);
+    }
+    [[nodiscard]] static std::uint64_t shadowMatrixAddress(FrameContext& frameContext) noexcept
+    {
+        return frameContext.shadowMatrixAddress_;
+    }
+    [[nodiscard]] static std::uint32_t shadowCascadeCount(FrameContext& frameContext) noexcept
+    {
+        return frameContext.shadowCascadeCount_;
+    }
+    [[nodiscard]] static std::uint32_t frameIndex(FrameContext& frameContext) noexcept
+    {
+        return frameContext.frameIndex_;
     }
 
     // Offscreen HDR target lifecycle (defined in renderer.cpp).

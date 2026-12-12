@@ -516,6 +516,86 @@ FrameRenderer::renderFrameImpl(const VulkanSwapchain& swapchain, VkQueue queue, 
         return std::unexpected(starforge::vulkan::describeFailure("vkBeginCommandBuffer", result));
     }
 
+    // Sun-shadow passes run before the scene pass: a depth-only render per
+    // cascade into this frame's shadow array layers.
+    if (record != nullptr && target != nullptr && target->shadows != nullptr &&
+        target->shadows->record && target->shadows->cascadeCount > 0 &&
+        target->shadows->frameImages != nullptr && target->shadows->layerViews != nullptr &&
+        target->shadows->lightViewProj != nullptr)
+    {
+        const auto& shadows = *target->shadows;
+        VkViewport shadowViewport{0.0f, static_cast<float>(shadows.extent.height),
+                                  static_cast<float>(shadows.extent.width),
+                                  -static_cast<float>(shadows.extent.height), 0.0f, 1.0f};
+        VkRect2D shadowScissor{{0, 0}, shadows.extent};
+        for (std::uint32_t cascade = 0; cascade < shadows.cascadeCount; ++cascade)
+        {
+            const std::size_t slot =
+                static_cast<std::size_t>(currentFrame_) * shadows.layerViewStride + cascade;
+            const VkImageView layerView = shadows.layerViews[slot];
+            if (layerView == VK_NULL_HANDLE)
+            {
+                continue;
+            }
+
+            VkImageMemoryBarrier2 toDepth{};
+            toDepth.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            toDepth.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT;
+            toDepth.srcAccessMask = 0;
+            toDepth.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                   VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            toDepth.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            toDepth.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            toDepth.newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            toDepth.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toDepth.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            toDepth.image = shadows.frameImages[currentFrame_];
+            toDepth.subresourceRange.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            toDepth.subresourceRange.baseMipLevel = 0;
+            toDepth.subresourceRange.levelCount = 1;
+            toDepth.subresourceRange.baseArrayLayer = cascade;
+            toDepth.subresourceRange.layerCount = 1;
+            VkDependencyInfo shadowDep{};
+            shadowDep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+            shadowDep.imageMemoryBarrierCount = 1;
+            shadowDep.pImageMemoryBarriers = &toDepth;
+            vkCmdPipelineBarrier2(cmd, &shadowDep);
+
+            VkRenderingAttachmentInfo depthAttachment{};
+            depthAttachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+            depthAttachment.imageView = layerView;
+            depthAttachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            depthAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            depthAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            // Reverse-Z: 0 is the far plane, so a cleared map shadows nothing.
+            depthAttachment.clearValue.depthStencil = VkClearDepthStencilValue{0.0f, 0};
+
+            VkRenderingInfo shadowRendering{};
+            shadowRendering.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+            shadowRendering.renderArea.offset = {0, 0};
+            shadowRendering.renderArea.extent = shadows.extent;
+            shadowRendering.layerCount = 1;
+            shadowRendering.colorAttachmentCount = 0;
+            shadowRendering.pDepthAttachment = &depthAttachment;
+            vkCmdBeginRendering(cmd, &shadowRendering);
+            vkCmdSetViewport(cmd, 0, 1, &shadowViewport);
+            vkCmdSetScissor(cmd, 0, 1, &shadowScissor);
+            shadows.record(cmd, shadows.extent, cascade, shadows.lightViewProj + cascade * 16u);
+            vkCmdEndRendering(cmd);
+
+            VkImageMemoryBarrier2 toRead = toDepth;
+            toRead.srcStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                                  VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+            toRead.srcAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            toRead.dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            toRead.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            toRead.oldLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+            toRead.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            shadowDep.pImageMemoryBarriers = &toRead;
+            vkCmdPipelineBarrier2(cmd, &shadowDep);
+        }
+    }
+
     const bool hasDepth = imageIndex < swapchain.depthViews().size();
     const VkImage depthImage = hasDepth ? swapchain.depthImages().at(imageIndex) : VK_NULL_HANDLE;
     const VkImageView depthView = hasDepth ? swapchain.depthViews().at(imageIndex) : VK_NULL_HANDLE;
