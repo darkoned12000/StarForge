@@ -145,6 +145,14 @@ add_test(NAME starforge_public_api_tests COMMAND starforge_public_api_tests)
 
 starforge_set_warnings(starforge_tests)
 
+# M5 Phase 1 gate: the CPU suite must not need the Vulkan loader at runtime.
+# starforge_bench propagates starforge_vulkan_queue (which links Vulkan) for
+# its GPU harness, but no CPU test references a Vulkan symbol. Without
+# --as-needed the linker records every shared library on the command line as
+# DT_NEEDED anyway; with it the unused loader is dropped and
+# check_cpu_tests_no_vulkan.py stays honest.
+target_link_options(starforge_tests PRIVATE "LINKER:--as-needed")
+
 target_include_directories(starforge_tests PRIVATE ${PROJECT_SOURCE_DIR}/apps/game)
 
 target_compile_definitions(starforge_tests
