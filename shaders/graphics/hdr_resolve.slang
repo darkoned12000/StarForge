@@ -20,8 +20,8 @@ struct PushConstants
     uint  mode;           // 0 = ACES (Narkowicz), 1 = Khronos PBR Neutral
     uint  frame;          // animates the dither pattern
     float aaStrength;     // FXAA blend: 0 disables, 1 = full
-    float pad1;
-    float pad2;
+    float gradeStrength;  // colour-grade blend: 0 disables, 1 = full
+    float streakStrength; // anamorphic bloom streak: 0 disables
 };
 [[vk::push_constant]] PushConstants pc;
 
@@ -141,6 +141,40 @@ float3 fxaa(float2 uv, float2 texel, float3 center)
     return (lB < lMin || lB > lMax) ? a : b;
 }
 
+// Horizontal anamorphic smear of the bloom buffer: a cheap 9-tap triangle
+// kernel. Bright engines, bolts and the sun get the classic sci-fi streak.
+float3 streakColor(float2 uv, float2 texel)
+{
+    float3 acc = float3(0.0f, 0.0f, 0.0f);
+    float weightSum = 0.0f;
+    [unroll]
+    for (int i = -4; i <= 4; ++i)
+    {
+        const float w = 1.0f - abs(float(i)) / 5.0f;
+        acc += bloomTex.SampleLevel(bloomSampler,
+                                   uv + float2(float(i) * 24.0f * texel.x, 0.0f), 0).rgb * w;
+        weightSum += w;
+    }
+    // Cool tint so the smear reads as lens dispersion, not fog.
+    return (acc / max(weightSum, 1e-4f)) * float3(0.55f, 0.75f, 1.0f);
+}
+
+// Display-space grade applied after tonemapping: a mild S-curve, a
+// saturation lift and a cool-shadow / warm-highlight split tone. Tuned to
+// the concept-art palette; kept gentle so the toon bands stay flat.
+float3 gradeColor(float3 color)
+{
+    float3 x = saturate(color);
+    color = lerp(color, x * x * (3.0f - 2.0f * x), 0.15f);
+
+    float luma = lumaOf(color);
+    color = lerp(float3(luma, luma, luma), color, 1.12f);
+
+    float t = saturate(luma);
+    color *= lerp(float3(0.93f, 0.97f, 1.07f), float3(1.05f, 1.01f, 0.95f), t);
+    return saturate(color);
+}
+
 [shader("fragment")]
 float4 fragmentMain(VSOutput input) : SV_Target
 {
@@ -150,6 +184,18 @@ float4 fragmentMain(VSOutput input) : SV_Target
     float3 color = shade(input.uv);
     if (pc.aaStrength > 0.0f)
         color = lerp(color, fxaa(input.uv, texel, color), saturate(pc.aaStrength));
+
+    // Screen blend keeps the streak glowing without clipping to flat white.
+    if (pc.streakStrength > 0.0f)
+    {
+        float3 streak = saturate(streakColor(input.uv, texel) * pc.streakStrength);
+        color = 1.0f - (1.0f - color) * (1.0f - streak);
+    }
+
+    // Grade last and after AA: it is low frequency and must not bias the
+    // edge detector.
+    if (pc.gradeStrength > 0.0f)
+        color = lerp(color, gradeColor(color), saturate(pc.gradeStrength));
 
     float3 g = pow(max(color, 0.0), 1.0 / 2.2);
     g += (ign(input.position.xy, pc.frame) - 0.5) / 255.0;

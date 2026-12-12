@@ -415,7 +415,10 @@ Renderer::renderFrame(const ClearColor& clearColor, const RecordFn& record, cons
                        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
             setViewport(half.width, half.height);
             beginPass(frame.bloomAView->handle(), half.width, half.height);
-            const float brightPush[4] = {1.0f, 0.0f, 0.0f, 0.0f}; // threshold 1.0
+            // Threshold 0.85 with an explicit soft knee: emissive cores and
+            // stars bloom earlier, while the 8-bit shoulder keeps the frame
+            // from flattening.
+            const float brightPush[4] = {0.85f, 0.5f, 0.0f, 0.0f};
             impl->brightPass->render(cmd, sceneColor, brightPush, sizeof(brightPush));
             vkCmdEndRendering(cmd);
 
@@ -484,16 +487,19 @@ Renderer::renderFrame(const ClearColor& clearColor, const RecordFn& record, cons
                 std::uint32_t mode;
                 std::uint32_t frame;
                 float aaStrength;
-                float pad1;
-                float pad2;
+                float gradeStrength;
+                float streakStrength;
             } push{};
             push.exposure = impl->hdrExposure;
             push.bloomStrength = 0.6f;
             push.vignette = 0.15f;
             push.mode = 1u; // PBR Neutral: preserves stylized palette
             push.frame = impl->hdrFrameCounter++ & 63u;
-            // FXAA lives in the resolve pass, before the UI is drawn.
+            // FXAA, anamorphic streak and grade all live in the resolve
+            // pass, before the UI is drawn.
             push.aaStrength = 1.0f;
+            push.gradeStrength = 1.0f;
+            push.streakStrength = 0.35f;
             const VkImageView bloomView = (frameIndex < impl->hdrFrames.size() && impl->hdrFrames[frameIndex].bloomAView)
                                               ? impl->hdrFrames[frameIndex].bloomAView->handle()
                                               : VK_NULL_HANDLE;

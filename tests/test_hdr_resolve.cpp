@@ -46,8 +46,8 @@ struct ResolvePush
     std::uint32_t mode = 1u; // PBR Neutral, the shipped mode
     std::uint32_t frame = 0u;
     float aaStrength = 0.0f;
-    float pad1 = 0.0f;
-    float pad2 = 0.0f;
+    float gradeStrength = 0.0f;
+    float streakStrength = 0.0f;
 };
 
 // A pixel is "intermediate" when its red channel sits strictly between the
@@ -182,7 +182,8 @@ TEST_CASE("HDR resolve: FXAA smooths silhouettes and leaves flat areas alone")
     scene->transitionToShaderReadOnly(cmd);
     submit();
 
-    auto runResolve = [&](float aaStrength) {
+    auto runResolve = [&](float aaStrength, float gradeStrength = 0.0f,
+                          float streakStrength = 0.0f) {
         begin();
         target->transitionToColorAttachment(cmd);
 
@@ -209,6 +210,8 @@ TEST_CASE("HDR resolve: FXAA smooths silhouettes and leaves flat areas alone")
 
         ResolvePush push;
         push.aaStrength = aaStrength;
+        push.gradeStrength = gradeStrength;
+        push.streakStrength = streakStrength;
         // Bloom is disabled; bind the scene as the second texture anyway so
         // the descriptor set is complete.
         effect->render(cmd, sceneView->handle(), &push, sizeof(push), sceneView->handle());
@@ -247,6 +250,7 @@ TEST_CASE("HDR resolve: FXAA smooths silhouettes and leaves flat areas alone")
 
     const auto noAa = runResolve(0.0f);
     const auto aa = runResolve(1.0f);
+    const auto graded = runResolve(0.0f, 1.0f);
 
     // A 1-sample edge is a binary step: nothing in between.
     CHECK(countIntermediate(noAa) == 0);
@@ -283,6 +287,36 @@ TEST_CASE("HDR resolve: FXAA smooths silhouettes and leaves flat areas alone")
         sumAa += aa[i];
     }
     CHECK(std::abs(sumNoAa - sumAa) / static_cast<double>(kW * kH) < 2.0);
+
+    // The grade tints the lit region but must leave black untouched (the
+    // split-tone multiplies, it does not lift the floor).
+    int maxGradeDiff = 0;
+    int maxBackground = 0;
+    for (std::uint32_t y = 0; y < kH; ++y)
+    {
+        for (std::uint32_t x = 0; x < kW; ++x)
+        {
+            const std::size_t i = (static_cast<std::size_t>(y) * kW + x) * 4;
+            if (x >= y + 6)
+            {
+                for (std::size_t c = 0; c < 3; ++c)
+                {
+                    maxGradeDiff = std::max(maxGradeDiff,
+                                            std::abs(static_cast<int>(graded[i + c]) -
+                                                     static_cast<int>(noAa[i + c])));
+                }
+            }
+            else if (y >= x + 6)
+            {
+                for (std::size_t c = 0; c < 3; ++c)
+                {
+                    maxBackground = std::max(maxBackground, static_cast<int>(graded[i + c]));
+                }
+            }
+        }
+    }
+    CHECK(maxGradeDiff >= 2);
+    CHECK(maxBackground <= 2);
 
     CHECK(context->validationErrorCount() == 0);
 
