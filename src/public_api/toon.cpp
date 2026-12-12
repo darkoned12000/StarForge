@@ -5,6 +5,8 @@
 #include "shader_dir.hpp"
 #include "toon_bridge.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <map>
@@ -89,6 +91,31 @@ void Toon::beginFrame() noexcept
     {
         impl_->backend->beginFrame();
     }
+}
+
+void Toon::setLights(std::span<const Light> lights)
+{
+    if (!impl_ || !impl_->backend)
+    {
+        return;
+    }
+
+    // Fixed stack storage: the render path must not allocate per frame.
+    constexpr std::size_t kMaxLights = 64;
+    const std::size_t count = std::min(lights.size(), kMaxLights);
+    std::array<bridge::RawToonLight, kMaxLights> raw{};
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        raw[i].position[0] = lights[i].positionView.x();
+        raw[i].position[1] = lights[i].positionView.y();
+        raw[i].position[2] = lights[i].positionView.z();
+        raw[i].radius = lights[i].radius;
+        for (int c = 0; c < 4; ++c)
+        {
+            raw[i].color[c] = lights[i].color[c];
+        }
+    }
+    impl_->backend->setLights(raw.data(), static_cast<std::uint32_t>(count));
 }
 
 void Toon::record(FrameContext& frameContext, const Context& context, const Params& params)

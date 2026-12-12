@@ -87,6 +87,17 @@ public:
         math::Vec4f highlightColor{0.0f, 0.0f, 0.0f, 0.0f}; // fourth ramp stop + threshold
     };
 
+    // One punctual light for the toon material (engine plume, muzzle flash,
+    // impact, explosion, beacon). The position is in view space - the same
+    // space as Context::lightDirectionView - and radius is the falloff
+    // distance in metres. Colour is rgb with intensity in w.
+    struct Light
+    {
+        math::Vec3f positionView{};
+        float radius = 40.0f;
+        math::Vec4f color{1.0f, 1.0f, 1.0f, 1.0f};
+    };
+
     // One mesh vertex: position, shading normal, baked smooth outline normal.
     // All values are in object space; no Vulkan types are exposed.
     struct MeshVertex
@@ -134,6 +145,11 @@ public:
     // draws cumulatively across the whole session and keeps growing its
     // per-frame draw-data buffer for no reason.
     void beginFrame() noexcept;
+
+    // Replaces the punctual lights used by subsequent record() calls this
+    // frame. Call after beginFrame(); at most 64 lights are kept and the
+    // extra ones are dropped. View-space positions, like Context.
+    void setLights(std::span<const Light> lights);
 
     // Uploads a mesh into renderer-owned GPU memory. The renderer must
     // outlive every mesh it creates. Empty vertex lists are rejected.

@@ -40,6 +40,13 @@ struct RawToonParams
     RawVec4f highlightColor;
 };
 
+struct RawToonLight
+{
+    float position[3] = {};
+    float radius = 40.0f;
+    float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+};
+
 struct RawToonVertex
 {
     float position[3] = {};
@@ -104,6 +111,9 @@ public:
     // Resets the per-frame draw bookkeeping (draw counter). Must be called
     // once per frame before any draw is recorded.
     void beginFrame() noexcept;
+
+    // Replaces this frame's punctual lights (view space). Null/zero clears.
+    void setLights(const RawToonLight* lights, std::uint32_t count);
 
     void render(VkCommandBuffer cmd, const RawToonContext& context, const RawToonParams& params);
 

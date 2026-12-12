@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cstdio>
+#include <span>
 #include <vector>
 #include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -39,9 +40,10 @@ struct Pixel
 };
 
 // Renders the toon cube once with the given view-space light direction and
-// returns the 64x64 readback pixels (row-major).
+// optional punctual lights, returning the 64x64 readback pixels (row-major).
 [[nodiscard]] std::vector<Pixel> renderToonCube(const math::Vec3f& lightDirectionView,
-                                               const math::Vec4f& midColor = {0.0f, 0.0f, 0.0f, 0.0f})
+                                               const math::Vec4f& midColor = {0.0f, 0.0f, 0.0f, 0.0f},
+                                               std::span<const ToonLight> lights = {})
 {
     constexpr std::uint32_t kW = 64;
     constexpr std::uint32_t kH = 64;
@@ -191,6 +193,7 @@ struct Pixel
     params.rimStrength = 0.0f; // keep band assertions exact
     params.outlineWidth = 2.0f; // pixels
 
+    toon->setLights(lights);
     toon->render(cmd, renderContext, params);
 
     vkCmdEndRendering(cmd);
@@ -332,4 +335,26 @@ TEST_CASE("Toon rendering: quantized bands and inverted-hull outline")
     CHECK(nearChannel(midTone.r, 0.35f));
     CHECK(nearChannel(midTone.g, 0.15f));
     CHECK(nearChannel(midTone.b, 0.4f));
+}
+
+TEST_CASE("Toon rendering: punctual light adds stepped colour to the hull")
+{
+    const auto base = renderToonCube(math::Vec3f{0.0f, 0.0f, 1.0f});
+
+    // Red light between the camera and the cube, wide enough to reach the
+    // front face; intensity 2 makes the contribution unambiguous.
+    ToonLight light;
+    light.positionView = math::Vec3f{0.0f, 0.0f, -3.0f};
+    light.radius = 6.0f;
+    light.color = math::Vec4f{1.0f, 0.0f, 0.0f, 2.0f};
+    const auto lit = renderToonCube(math::Vec3f{0.0f, 0.0f, 1.0f}, math::Vec4f{0.0f, 0.0f, 0.0f, 0.0f},
+                                   std::span<const ToonLight>(&light, 1));
+
+    const Pixel a = at(base, 32, 32);
+    const Pixel b = at(lit, 32, 32);
+    CHECK(b.r > a.r);                                  // red light raises red
+    CHECK(std::abs(static_cast<int>(b.g) - a.g) <= 2);  // no green added
+    CHECK(std::abs(static_cast<int>(b.b) - a.b) <= 2);  // no blue added
+    // The clear background is outside the light's reach.
+    CHECK(at(lit, 0, 0).r == 0);
 }

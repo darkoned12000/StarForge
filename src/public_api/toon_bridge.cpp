@@ -107,6 +107,30 @@ void RawToon::beginFrame() noexcept
     }
 }
 
+void RawToon::setLights(const RawToonLight* lights, std::uint32_t count)
+{
+    if (!impl_)
+    {
+        return;
+    }
+    if (lights == nullptr || count == 0)
+    {
+        impl_->renderer.setLights({});
+        return;
+    }
+
+    std::vector<environment::ToonLight> converted(count);
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        converted[i].positionView = ::starforge::math::Vec3f{
+            lights[i].position[0], lights[i].position[1], lights[i].position[2]};
+        converted[i].radius = lights[i].radius;
+        converted[i].color = ::starforge::math::Vec4f{
+            lights[i].color[0], lights[i].color[1], lights[i].color[2], lights[i].color[3]};
+    }
+    impl_->renderer.setLights(converted);
+}
+
 void RawToon::render(VkCommandBuffer cmd, const RawToonContext& context, const RawToonParams& params)
 {
     if (impl_)

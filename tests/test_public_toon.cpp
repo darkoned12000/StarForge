@@ -11,6 +11,7 @@
 #include "starforge/toon.hpp"
 #include "starforge/ui.hpp"
 
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <string>
@@ -175,6 +176,13 @@ TEST_CASE("Public Toon: production showcase composes through public API (9.5.6)"
     nebulaContext.viewProj = context.viewProj;
     nebulaContext.invViewProj = starContext.invViewProj;
     nebulaContext.resolution = starContext.resolution;
+
+    // Punctual light through the public facade (view space, like the context).
+    std::array<starforge::Toon::Light, 1> lights{};
+    lights[0].positionView = {0.0f, 0.0f, -3.0f};
+    lights[0].radius = 8.0f;
+    lights[0].color = {0.4f, 0.7f, 1.0f, 1.5f};
+    toon->setLights(lights);
 
     auto frame = renderer->renderFrame({}, [&](starforge::FrameContext& fc) {
         nebula->record(fc, nebulaContext, {});

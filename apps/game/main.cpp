@@ -38,11 +38,13 @@
 #include "ui_state.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -2086,21 +2088,69 @@ int main()
         // from the ship pose AFTER the simulation step, then advance all
         // effect pools once so plumes, cores and event sparks share the
         // same frame's transform (no one-frame lag during fast turns).
+        starforge::math::Vec3f engineLeft{};
+        starforge::math::Vec3f engineRight{};
+        float enginePower = 0.0f;
         {
-            const auto shipModel = matFromQuat(shipQuat);
+            const auto shipRotation = matFromQuat(shipQuat);
             const auto toWorld = [&](float x, float y, float z) {
-                const auto v = shipModel * starforge::math::Vec4f{x, y, z, 1.0f};
+                const auto v = shipRotation * starforge::math::Vec4f{x, y, z, 1.0f};
                 return starforge::math::Vec3f{v.x(), v.y(), v.z()};
             };
             const float power = std::clamp(flight.throttle * (flight.boost ? 1.9f : 1.0f),
                                            0.0f, 1.0f);
+            engineLeft = toWorld(-0.42f, 0.02f, 2.12f);
+            engineRight = toWorld(0.42f, 0.02f, 2.12f);
+            enginePower = power;
             fxState.setEngines(
-                toWorld(-0.42f, 0.02f, 2.12f), toWorld(0.42f, 0.02f, 2.12f),
+                engineLeft, engineRight,
                 toWorld(0.0f, 0.0f, 1.0f),
                 starforge::math::Vec4f{0.12f, 0.55f, 1.0f, 1.0f},
                 power, flight.boost, time);
         }
         fxState.update(frameDt);
+
+        // Punctual lights for the toon materials: the engine nozzles plus the
+        // brightest combat flashes, converted to view space (the shader's
+        // lighting space). Fixed capacity - no heap allocation per frame.
+        std::array<starforge::Toon::Light, 8> toonLights{};
+        std::size_t toonLightCount = 0;
+        {
+            const auto toView = [&](const starforge::math::Vec3f& worldPos) {
+                const auto v = view * starforge::math::Vec4f{worldPos.x(), worldPos.y(),
+                                                             worldPos.z(), 1.0f};
+                return starforge::math::Vec3f{v.x(), v.y(), v.z()};
+            };
+            const auto addLight = [&](const starforge::math::Vec3f& worldPos,
+                                      const starforge::math::Vec4f& color, float radius) {
+                if (toonLightCount >= toonLights.size()) return;
+                auto& light = toonLights[toonLightCount++];
+                light.positionView = toView(worldPos);
+                light.radius = radius;
+                light.color = color;
+            };
+            if (enginePower > 0.02f)
+            {
+                const float intensity = 0.8f + 1.4f * enginePower;
+                addLight(engineLeft, {0.2f, 0.55f, 1.0f, intensity}, 9.0f);
+                addLight(engineRight, {0.2f, 0.55f, 1.0f, intensity}, 9.0f);
+            }
+            // Explosions and shock rings become short-lived lights so combat
+            // illuminates the hull instead of only drawing additive glow.
+            for (const auto& fx : fxState.instances())
+            {
+                if (toonLightCount >= toonLights.size()) break;
+                if (fx.kind != starforge::CombatFx::Kind::Fireball &&
+                    fx.kind != starforge::CombatFx::Kind::Ring)
+                    continue;
+                const float energy = fx.color.w() * fx.fade;
+                if (energy < 0.5f) continue;
+                addLight(fx.position, {fx.color.x(), fx.color.y(), fx.color.z(), energy},
+                         std::max(6.0f, fx.radius * 3.0f));
+            }
+            toon->setLights(std::span<const starforge::Toon::Light>(toonLights.data(),
+                                                                   toonLightCount));
+        }
 
         auto frame = renderer->renderFrame(starContext.clearColor, [&](starforge::FrameContext& fc) {
             starfield->record(fc, starContext, sunBillboardParams);

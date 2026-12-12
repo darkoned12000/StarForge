@@ -46,7 +46,16 @@ struct alignas(16) DrawData
 static_assert(sizeof(DrawData) == 240, "Toon DrawData must match the shader layout (240 bytes)");
 static_assert(offsetof(DrawData, params) == 128, "Toon DrawData params offset must be 128");
 
-// Push constants for toon.slang: clip matrix + BDA pointer + mode. 80 bytes.
+// One punctual light as uploaded to toon.slang: position + radius, then
+// colour + intensity. Keep in sync with the shader's ToonLight struct.
+struct alignas(16) LightData
+{
+    math::Vec4f positionRadius{0.0f, 0.0f, 0.0f, 1.0f};
+    math::Vec4f color{0.0f, 0.0f, 0.0f, 0.0f};
+};
+static_assert(sizeof(LightData) == 32, "Toon light must match the shader layout (32 bytes)");
+
+// Push constants for toon.slang: clip matrix + BDA pointers + mode. 112 bytes.
 struct PushConstants
 {
     math::Mat4f mvp{1.0f};
@@ -56,13 +65,18 @@ struct PushConstants
     std::uint32_t vertexCount = 0;
     std::uint32_t pad0 = 0;
     std::uint32_t pad1 = 0;
+    std::uint64_t lightAddress = 0;
+    std::uint32_t lightCount = 0;
+    std::uint32_t pad2 = 0;
 };
 
-static_assert(sizeof(PushConstants) == 96, "Toon push constants must be 96 bytes");
+static_assert(sizeof(PushConstants) == 112, "Toon push constants must be 112 bytes");
 static_assert(offsetof(PushConstants, drawDataAddress) == 64, "Toon draw data address offset must be 64");
 static_assert(offsetof(PushConstants, vertexAddress) == 72, "Toon vertex address offset must be 72");
+static_assert(offsetof(PushConstants, lightAddress) == 96, "Toon light address offset must be 96");
 
 constexpr std::size_t kDrawDataStride = 256;
+constexpr std::size_t kLightStride = sizeof(LightData);
 constexpr std::uint32_t kDefaultMaxDrawsPerFrame = 512;
 
 
@@ -100,7 +114,8 @@ std::expected<ToonRenderer, std::string> ToonRenderer::create(const CreateInfo& 
     vkGetPhysicalDeviceProperties(info.physicalDevice, &deviceProps);
     if (deviceProps.limits.maxPushConstantsSize < sizeof(PushConstants))
     {
-        return std::unexpected("ToonRenderer: device push-constant range is smaller than 96 bytes");
+        return std::unexpected("ToonRenderer: device push-constant range is smaller than " +
+                               std::to_string(sizeof(PushConstants)) + " bytes");
     }
 
     VkPhysicalDeviceFeatures2 deviceFeatures{};
@@ -148,6 +163,27 @@ std::expected<ToonRenderer, std::string> ToonRenderer::create(const CreateInfo& 
         return std::unexpected(mappedDrawData.error());
     }
     renderer.mappedDrawData_ = *mappedDrawData;
+
+    // Per-frame-slot punctual lights. Small and host-visible: the shader
+    // reads them through BDA in the fragment stage.
+    auto lightBuffer = gpu_resources::Buffer::create(*renderer.allocator_, {
+        .size = static_cast<VkDeviceSize>(kLightStride * ToonRenderer::kMaxLightsPerFrame *
+                                          info.framesInFlight),
+        .usage = gpu_resources::BufferUsage::Storage,
+        .memory = gpu_resources::MemoryPlacement::CpuToGpu,
+        .name = "starforge.Toon.Lights",
+    });
+    if (!lightBuffer)
+    {
+        return std::unexpected(std::move(lightBuffer.error()));
+    }
+    renderer.lightBuffer_ = std::make_unique<gpu_resources::Buffer>(std::move(*lightBuffer));
+    auto mappedLights = renderer.lightBuffer_->map();
+    if (!mappedLights)
+    {
+        return std::unexpected(mappedLights.error());
+    }
+    renderer.mappedLights_ = *mappedLights;
 
     auto vertModule = internal::loadShaderModule(info.device, info.shaderDirectory + "/toon.vert.spv");
     if (!vertModule)
@@ -271,6 +307,10 @@ ToonRenderer::ToonRenderer(ToonRenderer&& other) noexcept
       currentDrawSlot_(std::exchange(other.currentDrawSlot_, 0)),
       allocator_(std::move(other.allocator_)),
       drawDataBuffer_(std::move(other.drawDataBuffer_)),
+      lightBuffer_(std::move(other.lightBuffer_)),
+      mappedLights_(std::exchange(other.mappedLights_, nullptr)),
+      lightFrameSlot_(std::exchange(other.lightFrameSlot_, 0)),
+      lightCount_(std::exchange(other.lightCount_, 0)),
       retiredDrawDataBuffers_(std::move(other.retiredDrawDataBuffers_)),
       mappedDrawData_(std::exchange(other.mappedDrawData_, nullptr)),
       toonPipeline_(std::exchange(other.toonPipeline_, std::nullopt)),
@@ -292,6 +332,10 @@ ToonRenderer& ToonRenderer::operator=(ToonRenderer&& other) noexcept
         currentDrawSlot_ = std::exchange(other.currentDrawSlot_, 0);
         allocator_ = std::move(other.allocator_);
         drawDataBuffer_ = std::move(other.drawDataBuffer_);
+        lightBuffer_ = std::move(other.lightBuffer_);
+        mappedLights_ = std::exchange(other.mappedLights_, nullptr);
+        lightFrameSlot_ = std::exchange(other.lightFrameSlot_, 0);
+        lightCount_ = std::exchange(other.lightCount_, 0);
         retiredDrawDataBuffers_ = std::move(other.retiredDrawDataBuffers_);
         mappedDrawData_ = std::exchange(other.mappedDrawData_, nullptr);
         toonPipeline_ = std::exchange(other.toonPipeline_, std::nullopt);
@@ -312,8 +356,12 @@ void ToonRenderer::destroy() noexcept
     }
     pipelineLayout_ = VK_NULL_HANDLE;
     drawDataBuffer_.reset();
+    lightBuffer_.reset();
     retiredDrawDataBuffers_.clear();
     mappedDrawData_ = nullptr;
+    mappedLights_ = nullptr;
+    lightFrameSlot_ = 0;
+    lightCount_ = 0;
     allocator_.reset();
     device_ = VK_NULL_HANDLE;
     framesInFlight_ = 2;
@@ -481,6 +529,10 @@ std::expected<ToonMesh, std::string> ToonRenderer::createTexturedMesh(
 void ToonRenderer::beginFrame() noexcept
 {
     drawsInFrame_ = 0;
+    // Lights belong to one frame only; rotate to the next per-frame slot so
+    // the previous frame can still read its own while this one is recorded.
+    lightFrameSlot_ = framesInFlight_ > 0 ? (lightFrameSlot_ + 1) % framesInFlight_ : 0;
+    lightCount_ = 0;
 
     // Release draw-data buffers that the overflow path replaced. They were
     // still referenced by the command buffer of the frame that triggered the
@@ -491,6 +543,29 @@ void ToonRenderer::beginFrame() noexcept
         vkDeviceWaitIdle(device_);
         retiredDrawDataBuffers_.clear();
     }
+}
+
+void ToonRenderer::setLights(std::span<const ToonLight> lights)
+{
+    lightCount_ = 0;
+    if (!mappedLights_ || !lightBuffer_ || lights.empty())
+    {
+        return;
+    }
+
+    const std::uint32_t count = static_cast<std::uint32_t>(
+        std::min<std::size_t>(lights.size(), ToonRenderer::kMaxLightsPerFrame));
+    auto* base = static_cast<LightData*>(mappedLights_) +
+                 static_cast<std::size_t>(lightFrameSlot_) * ToonRenderer::kMaxLightsPerFrame;
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        base[i].positionRadius = math::Vec4f{lights[i].positionView, lights[i].radius};
+        base[i].color = lights[i].color;
+    }
+    const VkDeviceSize offset =
+        static_cast<VkDeviceSize>(lightFrameSlot_) * ToonRenderer::kMaxLightsPerFrame * kLightStride;
+    (void)lightBuffer_->flush(offset, static_cast<VkDeviceSize>(count) * kLightStride);
+    lightCount_ = count;
 }
 
 void ToonRenderer::renderMesh(VkCommandBuffer cmd, const ToonRenderContext& context,
@@ -583,6 +658,13 @@ void ToonRenderer::renderMesh(VkCommandBuffer cmd, const ToonRenderContext& cont
         context.resolution.x > 0.0f ? context.resolution.x : 1.0f);
     push.pad1 = std::bit_cast<std::uint32_t>(
         context.resolution.y > 0.0f ? context.resolution.y : 1.0f);
+    if (lightBuffer_ && lightCount_ > 0)
+    {
+        push.lightAddress = lightBuffer_->deviceAddress(device_) +
+                            static_cast<std::uint64_t>(lightFrameSlot_) *
+                                ToonRenderer::kMaxLightsPerFrame * kLightStride;
+        push.lightCount = lightCount_;
+    }
 
     const std::uint32_t vertexCount = push.vertexCount > 0 ? push.vertexCount : 36u;
     const bool emissive = (params.capabilities & 1u) != 0;

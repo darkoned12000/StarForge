@@ -36,6 +36,16 @@ struct ToonRenderContext
     math::Vec2f resolution{0.0f, 0.0f};
 };
 
+// One punctual light for the toon material. The position is in view space,
+// the same space as ToonRenderContext::lightDirectionView. Colour is rgb
+// with intensity in w; radius is the falloff distance in metres.
+struct ToonLight
+{
+    math::Vec3f positionView{};
+    float radius = 40.0f;
+    math::Vec4f color{1.0f, 1.0f, 1.0f, 1.0f};
+};
+
 struct ToonParams
 {
     math::Vec4f baseColor{1.0f, 0.25f, 0.2f, 1.0f};
@@ -157,6 +167,10 @@ public:
     // toon draws when using a fixed frame-in-flight loop.
     void beginFrame() noexcept;
 
+    // Replaces the punctual lights used by subsequent draws this frame.
+    // Call after beginFrame(); at most kMaxLightsPerFrame are kept.
+    void setLights(std::span<const ToonLight> lights);
+
     // Records the outline pass followed by the toon-shaded mesh into an
     // active dynamic-rendering pass. The caller must have set viewport
     // and scissor for the target extent.
@@ -183,6 +197,8 @@ private:
     ToonRenderer() = default;
     void destroy() noexcept;
 
+    static constexpr std::uint32_t kMaxLightsPerFrame = 64;
+
     VkDevice device_ = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout_ = VK_NULL_HANDLE;
     std::uint32_t framesInFlight_ = 2;
@@ -191,6 +207,12 @@ private:
     std::uint32_t currentDrawSlot_ = 0;
     std::shared_ptr<gpu_resources::Allocator> allocator_;
     std::unique_ptr<gpu_resources::Buffer> drawDataBuffer_;
+    // Per-frame-slot punctual lights, host-mapped like the draw data so the
+    // GPU never reads a slot the CPU is about to overwrite.
+    std::unique_ptr<gpu_resources::Buffer> lightBuffer_;
+    void* mappedLights_ = nullptr;
+    std::uint32_t lightFrameSlot_ = 0;
+    std::uint32_t lightCount_ = 0;
     // Draw-data buffers replaced by the overflow path. They are still
     // referenced by the command buffer of the frame that triggered the
     // growth, so they can only be released once the device is idle.

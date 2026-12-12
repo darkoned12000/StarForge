@@ -87,6 +87,10 @@ convenience wrapper around the same path.
   outline thickness is specified in screen pixels. Diffuse color can use a
   three-stop ramp (`shadowColor` → `midColor` → `baseColor`); a `midColor`
   with alpha 0 uses the midpoint of the shadow and base colors.
+  `setLights()` supplies up to 64 punctual lights per frame (engine plumes,
+  muzzle flashes, impacts, explosions, beacons) with view-space positions,
+  a falloff radius and rgb+intensity colour; the shader quantizes their
+  falloff into the same cel bands as the key light.
 - `starforge::Asset` — CPU-side glTF 2.0 decoder (`loadFromMemory` for GLB,
   `loadFromFile` for GLB or ASCII `.gltf` with external/data URIs, `meshes()`)
   exposing positions, normals, UVs, tangents, indices and glTF material data

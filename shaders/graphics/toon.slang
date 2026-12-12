@@ -73,11 +73,23 @@ struct PushConstants
     uint vertexCount;
     uint pad0;
     uint pad1;
+    uint64_t lightAddress;
+    uint lightCount;
+    uint pad2;
 };
 
 [[vk::push_constant]] PushConstants pc;
 
+// One punctual light: view-space position + falloff radius, rgb + intensity.
+// Keep in sync with environment::ToonLight / LightData (32 bytes).
+struct ToonLight
+{
+    float4 positionRadius;
+    float4 color;
+};
+
 typedef vk::BufferPointer<DrawData> DrawDataPtr;
+typedef vk::BufferPointer<ToonLight> ToonLightPtr;
 
 struct VSOutput
 {
@@ -276,6 +288,21 @@ float4 fragmentMain(VSOutput input) : SV_Target
     if (hasTex) rim *= 0.5;
 
     float3 color = diffuse + (spec + rim) * draw.baseColor.rgb;
+
+    // Punctual lights (engines, bolts, impacts, explosions, beacons) in view
+    // space. Falloff is quantized into the same cel language as the key
+    // light, so local glow reads as stepped light instead of a smooth blob.
+    for (uint li = 0u; li < pc.lightCount; ++li)
+    {
+        ToonLightPtr lightPtr = { pc.lightAddress + uint64_t(li) * 32u };
+        const ToonLight light = lightPtr.Get();
+        const float3 toLight = light.positionRadius.xyz - input.positionView;
+        const float dist = max(length(toLight), 1e-3f);
+        const float atten = saturate(1.0f - dist / max(light.positionRadius.w, 1e-3f));
+        const float stepped = floor(atten * 3.0f + 0.5f) / 3.0f;
+        const float lightNdl = saturate(dot(normal, toLight / dist));
+        color += light.color.rgb * (light.color.a * stepped * lightNdl);
+    }
 
     // Fourth highlight ramp stop.
     if (draw.highlight.w > 0.0)
