@@ -1664,6 +1664,7 @@ unit of work; each names an owner so it is not lost.
 | Item | Verified by | Note |
 |------|-------------|------|
 | FXAA in the HDR resolve pass | T2 `test_hdr_resolve` | Edge detection on tonemapped luma, directional blend, flat-area early-out. Runs before the UI pass so HUD text stays crisp. `aaStrength` lives in the existing 32-byte push block. |
+| Display-space grade + anamorphic bloom streak | T2 `test_hdr_resolve` | Mild S-curve, +12% saturation, cool-shadow/warm-highlight split tone and a 9-tap horizontal smear of the bloom buffer, all push-controlled in `hdr_resolve`; bloom threshold lowered to 0.85 with an explicit knee. |
 | Flecs 4.2 locked-table crash fix | T1 full CPU suite | `syncPhysicsToEcs` was adding `Velocity` while iterating; updates are now collected and applied after the query. The suite previously aborted at `test_ai_exit_proof` and never ran 421 of 437 cases. |
 | CPU-test Vulkan-loader gate | `cpu_tests_no_vulkan_runtime` | The linker recorded `libvulkan` as `DT_NEEDED` despite no Vulkan symbol use; `--as-needed` on `starforge_tests` restores the M5 Phase 1 guarantee. |
 | Rock visibility-band unification | T1/T3 | `kRockFadeStart`/`kRockFadeEnd` now live in `game_bridge.hpp` and drive the draw radius, sort cutoff and LOD boundary, so the 2400 m dissolve can no longer be clipped at 2200 m. |
@@ -1690,6 +1691,16 @@ unit of work; each names an owner so it is not lost.
 
 These are additive to, not a replacement for, the External review
 follow-ups table below.
+
+**Shadow design note (why it is not a one-pass change).** The public API
+records one scene callback per frame and each facade owns its own
+pipeline, so sun shadows need an API design step first: (1) a depth-only
+shadow pass before the scene pass, (2) a public way for the game to
+record casters into it (a shadow-mode `FrameContext` or an explicit
+shadow record callback), (3) depth-only pipeline variants per facade
+(toon, rock field, planet), and (4) a shadow-map descriptor plus light
+matrix on the receiver side (Toon context and `toon.slang`). Record the
+decision as an ADR, then implement; do not bolt it onto the resolve pass.
 
 ## External review follow-ups (2026-11, prioritised backlog)
 
